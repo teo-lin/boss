@@ -1,1 +1,0 @@
-../../.agents/skills/role/SKILL.md
