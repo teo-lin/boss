@@ -1,0 +1,294 @@
+#!/usr/bin/env node
+// A deterministic ACP agent for qualifying runtimes (Kandev, acpx, afox's own
+// adapters) without a model. It speaks ACP v1 over stdio and misbehaves on purpose,
+// in exactly the ways the plan's lifecycle contract has to survive.
+//
+// Every chunk it streams is tagged with the prompt it belongs to — "[p2 3/40]" — so
+// a test can check mechanically which turn a runtime filed it under. Prompts are
+// numbered across all sessions in one --state file, so a runtime that quietly opens a
+// new native session on "resume" cannot make the second prompt look like the first.
+// Sessions are persisted to --state, so session/load works across a process restart.
+//
+//   node qualify/fake-acp-agent.mjs [options]
+//     --state <file>        persist sessions (default: memory only)
+//     --chunks <n>          chunks in a long reply (default 40)
+//     --chunk-ms <ms>       delay between chunks (default 150)
+//     --tail <mode>         output for a cancelled prompt that arrives late:
+//                           none | before-cancel-response | after-cancel-response | next-prompt
+//     --tail-chunks <n>     how many late chunks (default 3)
+//     --tail-kind <kind>    message (default) | tool: late tool calls instead of text, which
+//                           ACP asks clients to accept after a cancel
+//     --tail-unsaved        keep late output out of the saved history, so session/load
+//                           cannot replay it
+//     --persist-unsent      when a prompt is cancelled, store output for it that was never
+//                           streamed; session/load replays it (a harness that saves more
+//                           than it sent, as one that saves the whole generated message does)
+//     --stale-answer        after a cancel, answer the cancelled prompt instead of the new one
+//                           (what a model that lost track of the conversation does)
+//     --permission          ask session/request_permission before every reply
+//     --delay-ready <ms>    wait before answering initialize
+//     --exit-after-accept   exit as soon as a prompt arrives (disconnect after acceptance)
+//     --child-job           start a detached child process per prompt and leave it running
+//     --log <file>          append every message in and out, for debugging
+//
+// A prompt containing NONCE-xxxx (and optionally ASG-xxxx) gets a one-line reply with
+// those tokens, like a well-behaved worker. Anything else gets a long tagged reply.
+
+import { spawn } from 'node:child_process'
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
+
+const argv = process.argv.slice(2)
+const flag = (name) => argv.includes(`--${name}`)
+const opt = (name, dflt) => {
+  const i = argv.indexOf(`--${name}`)
+  return i >= 0 && i + 1 < argv.length ? argv[i + 1] : dflt
+}
+const cfg = {
+  state: opt('state', null),
+  chunks: Number(opt('chunks', 40)),
+  chunkMs: Number(opt('chunk-ms', 150)),
+  tail: opt('tail', 'none'),
+  tailChunks: Number(opt('tail-chunks', 3)),
+  tailKind: opt('tail-kind', 'message'),
+  tailUnsaved: flag('tail-unsaved'),
+  persistUnsent: flag('persist-unsent'),
+  staleAnswer: flag('stale-answer'),
+  permission: flag('permission'),
+  delayReady: Number(opt('delay-ready', 0)),
+  exitAfterAccept: flag('exit-after-accept'),
+  childJob: flag('child-job'),
+  log: opt('log', null),
+}
+const TAILS = ['none', 'before-cancel-response', 'after-cancel-response', 'next-prompt']
+if (!TAILS.includes(cfg.tail) || !['message', 'tool'].includes(cfg.tailKind)) {
+  console.error(`fake-acp-agent: --tail must be one of ${TAILS.join(', ')}; --tail-kind message or tool`)
+  process.exit(2)
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+const log = (dir, msg) => { if (cfg.log) appendFileSync(cfg.log, `${new Date().toISOString()} ${dir} ${JSON.stringify(msg)}\n`) }
+
+// --- persisted sessions -----------------------------------------------------
+// { seq, sessions: { [sessionId]: { cwd, history: [{ role, text, seq }], cancelled: { seq, text } | null } } }
+// A runtime may run several copies against one file (Kandev's capability probe and the
+// real session), so reads take the newest prompt number and writes merge, not replace.
+const readStore = () => (cfg.state && existsSync(cfg.state) ? JSON.parse(readFileSync(cfg.state, 'utf8')) : { seq: 0, sessions: {} })
+const store = readStore()
+const sessions = store.sessions
+const nextSeq = () => (store.seq = Math.max(store.seq, readStore().seq) + 1)
+const save = () => {
+  if (!cfg.state) return
+  const disk = readStore()
+  writeFileSync(cfg.state, JSON.stringify({ seq: Math.max(disk.seq, store.seq), sessions: { ...disk.sessions, ...sessions } }, null, 1))
+}
+
+// --- JSON-RPC over stdio ----------------------------------------------------
+const send = (msg) => { log('out', msg); process.stdout.write(JSON.stringify(msg) + '\n') }
+const respond = (id, result) => send({ jsonrpc: '2.0', id, result })
+const fail = (id, code, message) => send({ jsonrpc: '2.0', id, error: { code, message } })
+const update = (sessionId, u) => send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update: u } })
+const say = (sessionId, text) => update(sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } })
+
+let nextOutId = 1
+const awaiting = new Map()
+const ask = (method, params) => new Promise((resolve) => {
+  const id = `fake-${nextOutId++}`
+  awaiting.set(id, resolve)
+  send({ jsonrpc: '2.0', id, method, params })
+})
+
+// One active turn per session: { seq, text, cancelled, done }
+const active = new Map()
+
+const promptText = (prompt) => (prompt || [])
+  .map((p) => (p.type === 'text' ? p.text : p.type === 'resource' ? p.resource?.text || '' : ''))
+  .join('\n')
+
+async function streamLong(sessionId, turn, label) {
+  let out = ''
+  for (let i = 1; i <= cfg.chunks; i++) {
+    if (turn.cancelled) break
+    const piece = `[p${turn.seq} ${i}/${cfg.chunks}] ${label} `
+    say(sessionId, piece)
+    out += piece
+    await sleep(cfg.chunkMs)
+  }
+  return out
+}
+
+// Late output for a cancelled prompt, as message chunks or as tool calls that finish
+// late. Returns the text to save in history, or '' with --tail-unsaved.
+async function emitTail(sessionId, seq) {
+  let out = ''
+  for (let i = 1; i <= cfg.tailChunks; i++) {
+    const piece = `[p${seq} tail ${i}/${cfg.tailChunks}] late output from the cancelled prompt `
+    if (cfg.tailKind === 'tool') {
+      const toolCallId = `late-p${seq}-${i}`
+      update(sessionId, { sessionUpdate: 'tool_call', toolCallId, title: piece, kind: 'other', status: 'in_progress' })
+      update(sessionId, { sessionUpdate: 'tool_call_update', toolCallId, status: 'completed', content: [{ type: 'content', content: { type: 'text', text: piece } }] })
+    } else {
+      say(sessionId, piece)
+    }
+    out += piece
+    await sleep(Math.min(cfg.chunkMs, 100))
+  }
+  return cfg.tailUnsaved ? '' : out
+}
+
+function startChildJob() {
+  const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 10 * 60 * 1000)'], { detached: true, stdio: 'ignore' })
+  child.unref()
+  return child.pid
+}
+
+async function handlePrompt(id, { sessionId, prompt }) {
+  const s = sessions[sessionId]
+  if (!s) return fail(id, -32602, `unknown session ${sessionId}`)
+  if (active.has(sessionId)) return fail(id, -32600, 'a prompt is already running in this session')
+  if (cfg.exitAfterAccept) { log('note', 'exiting after accepting a prompt'); process.exit(0) }
+
+  const text = promptText(prompt)
+  const turn = { seq: nextSeq(), text, cancelled: false }
+  active.set(sessionId, turn)
+  s.history.push({ role: 'user', text, seq: turn.seq })
+  save()
+
+  let reply = ''
+  // Late output from the previous, cancelled prompt, delivered inside this turn.
+  if (cfg.tail === 'next-prompt' && s.cancelled) reply += await emitTail(sessionId, s.cancelled.seq)
+
+  if (cfg.permission && !turn.cancelled) {
+    const r = await ask('session/request_permission', {
+      sessionId,
+      toolCall: { toolCallId: `perm-${turn.seq}`, title: `fake action for p${turn.seq}`, kind: 'execute', status: 'pending' },
+      options: [
+        { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+        { optionId: 'reject', name: 'Reject', kind: 'reject_once' },
+      ],
+    })
+    const outcome = r?.result?.outcome
+    if (!(outcome?.outcome === 'selected' && outcome.optionId === 'allow')) {
+      const piece = `[p${turn.seq}] PERMISSION-DENIED`
+      say(sessionId, piece)
+      reply += piece
+      return finish(id, s, sessionId, turn, reply)
+    }
+  }
+
+  if (cfg.childJob) {
+    const pid = startChildJob()
+    const piece = `[p${turn.seq}] CHILD-PID ${pid} `
+    say(sessionId, piece)
+    reply += piece
+  }
+
+  const answerTo = cfg.staleAnswer && s.cancelled ? s.cancelled : { seq: turn.seq, text }
+  const nonce = answerTo.text.match(/NONCE-[A-Z0-9]+/)
+  if (nonce && !turn.cancelled) {
+    const asg = answerTo.text.match(/ASG-[A-Z0-9]+/)
+    const piece = `[p${turn.seq}] ${nonce[0]}${asg ? ' ' + asg[0] : ''}`
+    say(sessionId, piece)
+    reply += piece
+  } else if (!turn.cancelled) {
+    const label = answerTo.seq === turn.seq ? 'answering this prompt' : `answering the cancelled prompt p${answerTo.seq}`
+    reply += await streamLong(sessionId, turn, label)
+  }
+  return finish(id, s, sessionId, turn, reply)
+}
+
+async function finish(id, s, sessionId, turn, reply) {
+  s.history.push({ role: 'assistant', text: reply, seq: turn.seq })
+  if (turn.cancelled) {
+    s.cancelled = { seq: turn.seq, text: turn.text }
+    if (cfg.persistUnsent) s.history.push({ role: 'assistant', text: `[p${turn.seq} unsent] generated before the cancel, saved, never streamed`, seq: turn.seq })
+    if (cfg.tail === 'before-cancel-response') {
+      const tail = await emitTail(sessionId, turn.seq)
+      s.history[s.history.length - 1].text += tail
+    }
+  } else {
+    s.cancelled = null
+  }
+  save()
+  active.delete(sessionId)
+  respond(id, { stopReason: turn.cancelled ? 'cancelled' : 'end_turn' })
+  if (turn.cancelled && cfg.tail === 'after-cancel-response') {
+    await sleep(200)
+    const tail = await emitTail(sessionId, turn.seq)
+    if (tail) { s.history.push({ role: 'assistant', text: tail, seq: turn.seq }); save() }
+  }
+}
+
+async function handle(msg) {
+  log('in', msg)
+  if (msg.id !== undefined && !msg.method) { // a response to one of our requests
+    awaiting.get(msg.id)?.(msg)
+    awaiting.delete(msg.id)
+    return
+  }
+  const { id, method, params = {} } = msg
+  switch (method) {
+    case 'initialize':
+      if (cfg.delayReady) await sleep(cfg.delayReady)
+      return respond(id, {
+        protocolVersion: 1,
+        agentCapabilities: {
+          loadSession: true,
+          promptCapabilities: { image: false, audio: false, embeddedContext: false },
+          // Claimed so runtimes that inject their own MCP server (Kandev does) will start
+          // a session; the servers in session/new are accepted and never contacted.
+          mcpCapabilities: { http: true, sse: true },
+        },
+        authMethods: [],
+        agentInfo: { name: 'afox-fake-acp', version: '0.1.0' },
+      })
+    case 'authenticate':
+      return respond(id, {})
+    case 'session/new': {
+      const sessionId = `fake-${randomUUID()}`
+      sessions[sessionId] = { cwd: params.cwd, history: [], cancelled: null }
+      save()
+      return respond(id, { sessionId })
+    }
+    case 'session/load': {
+      const s = (sessions[params.sessionId] ??= readStore().sessions[params.sessionId])
+      if (!s) return fail(id, -32602, `unknown session ${params.sessionId}`)
+      for (const h of s.history) {
+        update(params.sessionId, {
+          sessionUpdate: h.role === 'user' ? 'user_message_chunk' : 'agent_message_chunk',
+          content: { type: 'text', text: h.text },
+        })
+      }
+      return respond(id, {})
+    }
+    case 'session/prompt':
+      return handlePrompt(id, params)
+    case 'session/cancel': {
+      const turn = active.get(params.sessionId)
+      if (turn) turn.cancelled = true
+      return
+    }
+    case 'session/set_mode':
+    case 'session/set_model':
+    case 'session/set_config_option':
+      return respond(id, {})
+    default:
+      if (id !== undefined) return fail(id, -32601, `method not found: ${method}`)
+  }
+}
+
+let buf = ''
+process.stdin.setEncoding('utf8')
+process.stdin.on('data', (d) => {
+  buf += d
+  let i
+  while ((i = buf.indexOf('\n')) >= 0) {
+    const line = buf.slice(0, i).trim()
+    buf = buf.slice(i + 1)
+    if (!line) continue
+    let msg
+    try { msg = JSON.parse(line) } catch { log('bad', line); continue }
+    handle(msg).catch((e) => log('error', String(e?.stack || e)))
+  }
+})
+process.stdin.on('end', () => process.exit(0))
