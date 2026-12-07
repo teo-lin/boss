@@ -277,6 +277,9 @@ async function handle(msg) {
   }
 }
 
+// The pid lets a test check that stopping a session ends this process.
+log('start', { pid: process.pid })
+
 let buf = ''
 process.stdin.setEncoding('utf8')
 process.stdin.on('data', (d) => {
