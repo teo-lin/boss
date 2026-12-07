@@ -10,3 +10,18 @@
 
 # Beads / Dolt files (added by bd init)
 *.gate.lock*
+
+# Local-only and potentially sensitive files
+.env.*
+!.env.example
+.claude/settings.local.json
+CLAUDE.local.md
+*.pem
+*.key
+.DS_Store
+Thumbs.db
+
+# Logs, test output and dependencies
+*.log
+node_modules/
+coverage.json
