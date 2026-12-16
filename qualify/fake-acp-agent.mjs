@@ -32,8 +32,9 @@
 //     --log <file>          append every message in and out, for debugging
 //     --reply-extra <file>  JSON object { "<regex>": "<text>" }: the first regex that matches
 //                           the prompt appends its text after the nonce line
+//     --ticket <id>         the ticket ID to echo in the nonce line (default: any T-n)
 //
-// A prompt containing NONCE-xxxx (and optionally ASG-xxxx, T-n and REV-hash) gets a
+// A prompt containing NONCE-xxxx (and optionally ASG-xxxx, the ticket and REV-hash) gets a
 // one-line reply with those tokens, like a well-behaved worker. Anything else gets a long tagged reply.
 
 import { spawn } from 'node:child_process'
@@ -62,6 +63,7 @@ const cfg = {
   childJob: flag('child-job'),
   log: opt('log', null),
   replyExtra: opt('reply-extra', null) ? Object.entries(JSON.parse(readFileSync(opt('reply-extra'), 'utf8'))) : [],
+  ticket: opt('ticket', null),
 }
 const TAILS = ['none', 'before-cancel-response', 'after-cancel-response', 'next-prompt']
 if (!TAILS.includes(cfg.tail) || !['message', 'tool'].includes(cfg.tailKind)) {
@@ -189,7 +191,8 @@ async function handlePrompt(id, { sessionId, prompt }) {
   const answerTo = cfg.staleAnswer && s.cancelled ? s.cancelled : { seq: turn.seq, text }
   const nonce = answerTo.text.match(/NONCE-[A-Z0-9]+/)
   if (nonce && !turn.cancelled) {
-    const tokens = [/ASG-[A-Z0-9]+/, /\bT-\d+\b/, /\bREV-[0-9a-f]+\b/].map((re) => answerTo.text.match(re)?.[0]).filter(Boolean)
+    const ticketRe = cfg.ticket ? new RegExp(`\\b${cfg.ticket.replace(/[^A-Za-z0-9]/g, '\\$&')}\\b`) : /\bT-\d+\b/
+    const tokens = [/ASG-[A-Z0-9]+/, ticketRe, /\bREV-[0-9a-f]+\b/].map((re) => answerTo.text.match(re)?.[0]).filter(Boolean)
     const extra = cfg.replyExtra.find(([re]) => new RegExp(re).test(answerTo.text))?.[1]
     const piece = `[p${turn.seq}] ${[nonce[0], ...tokens].join(' ')}${extra ? `\n${extra}` : ''}`
     say(sessionId, piece)

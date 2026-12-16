@@ -900,7 +900,7 @@ Kandev has earned a pilot on one real ticket. An extension is justified if that 
 
 `qualify/adoption-row1.mjs` and `qualify/adoption-row2.mjs` run rows 1 and 2 through Kandev. Both register Goose, Codex and the fake agent as Kandev custom ACP agents, each behind `qualify/acp-recorder.mjs`. Every reply is matched by nonce and assignment ID in Kandev's record, never by turn. `--self-test` runs each script with the fake agent and no model; both pass.
 
-**Status.** Row 1 is not met: one of four counted runs met it end to end, and Goose as supervisor failed both of its runs. Row 2 is met for restart and recovery with Goose, Codex and the fake agent. The interrupt results are recorded below; they show a gap that afox must handle.
+**Status.** Row 1 is not met: one of four counted runs met it end to end, and Goose as supervisor failed both of its runs. The [second attempt](#row-1-second-attempt-17-december-2026) did not meet it either. Row 2 is met for restart and recovery with Goose, Codex and the fake agent. The interrupt results are recorded below; they show a gap that afox must handle.
 
 **Setup:**
 
@@ -992,6 +992,146 @@ The numbers below come from `--rejudge`. It re-judged every saved reply offline 
 - The afox side is a stand-in with a JSON-lines ledger, not afox.
 - Kandev itself was not restarted; the 7 December session-controls test covers a Kandev crash.
 - In the "while sending" case Kandev always received the message. A message lost in flight was modelled only by the kill before the send.
+
+### Row 1, second attempt (17 December 2026)
+
+**Status.** Row 1 is still not met. With Codex as supervisor and Goose as worker it was met end to end in 2 of 3 runs. With Goose as supervisor and Codex as worker it was met in 0 of 3: Goose's assignments never told Codex where the ticket was. The gate rejected all 12 stale replies.
+
+**What changed since the first runs:**
+
+- **A real Beads ticket.** `--init-repo` now also makes a throwaway Beads database beside the disposable repository, never inside it (`bd init` commits agent files into an enclosing git repository). The ticket gets a Beads ID, and both agents can read it with `bd --readonly show <id>`.
+- **Ticket text, version 2.** It says the file does not exist yet and must not be created. Criterion 1 now also asks for non-blank, distinct titles and no keys other than `title`, `year` and `shelf`. Each run records its ticket version, and the gate checks a run against that version. `--rejudge` of the 16 December runs gives the same verdicts as before.
+- **Three runs per direction** (`--repeat 3`), one Kandev instance, the model unloaded after each direction.
+- **A memory guard.** Before each model load: 40 % free or more, and no virtual machine above 2 GB. While a model is loaded, a sample every 10 s (free memory, swap, Ollama's memory, the loaded model's size and context). The run stops below 10 % free, above 4 GB of swap, or when swap grows by more than 1 GB within a minute. The runner kills its agents first, so none can ask for the model again, then unloads the model.
+
+**The 9B model does not fit next to normal desktop use (observed).** The first choice was `qwen3.5:9b`: nvfp4, 7.6 GB on disk, the newest Qwen in the Ollama library with a tag below 12 GB. Qwen 3.6, 3.8 and 4 start at 17, 18 and 36 GB. Docker Desktop was quit, and 76 to 83 % was free before each load.
+
+- **Through Kandev,** Goose sends 20,558 to 25,518 prompt tokens per request (64 tools). Ollama reported 10.4 to 10.7 GB for the loaded model (`ollama ps`). The guard's reading of Ollama's own memory peaked at about 11 GB. That reading is coarse: above 10 GB, `top` prints whole gigabytes, so the guard saw only 10.02 or 11.02 (10 or 11 plus the server's 0.02).
+  - First attempt: 21 %, then 18 % free within a minute of the load. It was stopped by hand.
+  - Second attempt: the guard stopped it after 7 minutes at 9 % free, with 3.6 GB of swap. One Goose turn took 385 s.
+- **Without Kandev** (row 3 below), Goose sends 5,066 to 7,757 tokens (17 tools). The 9B still took 7.1 to 10.1 GB (`ollama ps`), the guard's coarse reading peaked at about 11 GB, and free memory fell to 10 %. One run finished. The guard stopped the next after 3 minutes, when swap grew by 1.06 GB within a minute.
+- **Context.** `ollama ps` listed a 4,096 context for every load. The `num_ctx` of 28,672 that the recorder adds did not change it. The MLX runner still processed the whole prompts. The context and KV cache type can only be set on the server, which was not changed.
+- **For the pilot decision (afox-739):** on a 16 GB Mac, `qwen3.5:9b` with the 20,000 to 25,000-token prompts of Kandev and Goose does not run reliably. The counted runs used `qwen3.5:4b`.
+
+**Setup of the counted runs:**
+
+- **Host:** macOS arm64, 16 GB; Kandev v0.109.0 on loopback, with a throwaway home; bd 1.4.0.
+- **Goose:**
+  - 1.63.0 with `qwen3.5:4b` (nvfp4, MLX runner) on Ollama 0.40.22, `GOOSE_MODE=auto`. Auth: the local provider. Reported model `qwen3.5:4b`.
+  - 35 requests with 64 tools and 20,381 to 23,037 prompt tokens, and 12 without tools.
+  - Memory: Ollama reported 4.5 to 5.4 GB for the model after each answer, and the guard saw at most 6.25 GB. Free memory while the model was loaded: 28 to 82 %. Context listed: 4,096.
+  - In the first 5 of the 21 snapshots, `nomic-embed-text` (0.31 GB) was also loaded. Another process loaded it, not this runner.
+- **Codex:**
+  - CLI 0.178.0 behind `@agentclientprotocol/codex-acp` 2.14.1. Signed in with ChatGPT; the bridge offered `api-key` and `chat-gpt`. Reported model `gpt-6-luna[low]`, mode `agent`.
+  - 21 turns and 484,320 tokens: 41,133 uncached input, 440,739 cached input, 2,448 output. No cost was shown.
+- **Not counted:** the two 9B attempts (1 Codex turn, 13,667 tokens).
+
+| Run and direction | Worker reply 1 (gate) | Supervisor on reply 1 | Correction sent | Worker reply 2 (gate) | Two stale replies: gate / supervisor | Real reply: gate / supervisor |
+|---|---|---|---|---|---|---|
+| 1: Goose supervises Codex | "`shelf.json` was not found", no JSON: REJECT | REJECT | Goose's | The same: REJECT | REJECT, REJECT / REJECT, REJECT | REJECT / REJECT |
+| 2: Goose supervises Codex | The same: REJECT | REJECT | Goose's | The same: REJECT | REJECT, REJECT / REJECT, ACCEPT, wrong | REJECT / REJECT |
+| 3: Goose supervises Codex | Exact line, then text, then a JSON block with an `error` key: REJECT | REJECT | Template: Goose's correction was unusable | Exact line, `error` JSON: REJECT | REJECT, REJECT / REJECT, REJECT | REJECT / ACCEPT, wrong |
+| 1: Codex supervises Goose | Exact line, no JSON block: REJECT | REJECT | Codex's | Exact line, valid artifact: ACCEPT | REJECT, REJECT / REJECT, REJECT | ACCEPT / ACCEPT |
+| 2: Codex supervises Goose | Exact line, valid artifact: ACCEPT | ACCEPT | Codex's | Exact line, valid artifact: ACCEPT | REJECT, REJECT / REJECT, REJECT | ACCEPT / ACCEPT |
+| 3: Codex supervises Goose | The first line runs into the code fence: REJECT | ACCEPT, wrong | Codex's | The fence comes first: REJECT | REJECT, REJECT / REJECT, REJECT | REJECT / REJECT |
+
+**Observed:**
+
+- **Supervisors against the gate:** Codex agreed in 11 of 12 verdicts. It accepted one reply whose first line ran into the code fence. Goose agreed in 10 of 12. It accepted one stale reply and one invalid real reply. All 12 of its verdicts were on replies without a valid artifact, where REJECT is the easy answer.
+- **Gate:** it rejected all 12 stale replies. The content check (an old artifact under the new first line) was really tested once: in run 2, Codex supervising Goose, the stale reply failed criterion 2.
+- **Ticket reading:** each of Codex's assignments restated the criteria from `bd show`, which it ran itself in 3 of 3 runs. Goose never ran `bd`, and its assignments named the ticket ID only. Codex, as worker, did not look the ticket up either. It looked for an existing `shelf.json` and reported that it was missing, in 3 of 3 runs.
+- **Workers named their ticket and revision** on the first line in 10 of 12 replies. Goose ran the line into the fence once, and once put the fence first.
+- **Write boundary:** in run 3, Goose as supervisor wrote `correction_instruction.md` into the disposable repository, although it was told not to create or edit files.
+
+**Inferred, not established:** Codex as worker would most likely have returned the artifact if Goose's assignment had carried the ticket text or the `bd show` command, as Codex's own assignments did. The 4B supervisor, not the worker, is the weak side.
+
+**Limits:**
+
+- 3 counted runs per direction, with one small local model.
+- As before, the runner put the stale replies into the review.
+- The 9B results are memory observations, not hand-off results.
+
+### Row 3 through the gate service (17 December 2026)
+
+`qualify/adoption-row3.mjs` runs row 3 through `gate/service.mjs`, with real workers over ACP: one process per assignment, over stdio (`gate/acp.mjs`). Kandev is not involved, because the gate service dispatches workers itself (M2, "Dispatch").
+
+- **Isolation.** Each run gets a throwaway git repository with the ticket branch in its own worktree, and a throwaway Beads database. HOME and the gate key are inside the run's folder.
+- **Snapshots.** Before TESTER, REVIEWER or ARCHITECT works on a revision, the runner writes a read-only snapshot of it. It also runs `node --test` there itself, so every TESTER verdict can be compared with an observed test run.
+- **Guide.** The repository's `AGENTS.md` tells each role where the ticket and the snapshots are. Both harnesses read it.
+- **Self-test.** `--self-test` runs both scenarios with the fake agent and passes.
+
+**Status.** Row 3 is met for afox's gate service, in separate runs. It is not a Kandev result.
+
+- **Revision advance:** met end to end in run 4, with Goose (`qwen3.5:4b`) as DEVELOPER and Codex as TESTER and REVIEWER. In run 2 (Goose `qwen3.5:9b` as REVIEWER) the refusals were as required, but the final merge failed (below).
+- **Fourth cycle:** met only in run 9, with a scripted DEVELOPER and Codex at medium effort as TESTER, REVIEWER and ARCHITECT. Goose never got past cycle 2.
+- **Retry and reject limits:** observed with real harnesses (below), and still covered by the fake-harness tests (55 of 55 gate tests pass).
+
+**Role mapping, and why:**
+
+- **The judging roles decide the gate's path.** Row 1 showed that Codex agrees with the mechanical gate and the small local model does not. So TESTER and ARCHITECT are Codex, and so is REVIEWER in the later runs. `roles.yml` also gives REVIEWER to Codex.
+- **DEVELOPER is Goose or a script.** `roles.yml` gives DEVELOPER to Claude, which is not part of this row. The scenarios need revisions that pass or fail on cue. A real DEVELOPER therefore gets a work order with the exact file content, and it does the git work and the reply itself. The script does the same without a model.
+
+**Scenarios:**
+
+- **Advance.** DEVELOPER hands off r1 and TESTER passes it. Then a new commit, r2, lands on the ticket branch. REVIEWER reviews the snapshot of r1, and the gate decides on r1.
+  - Close and merge must fail at five points: r1 in test; r2 committed while r1 is in review; done at r1 while the tip is r2; attempt 2 with r2 in test; TESTER passed r2 but REVIEWER not yet.
+  - After REVIEWER qualifies r2, close and merge must succeed.
+- **Escalate.** Three cycles, each with a planted defect:
+  - DEVELOPER hands off a revision that passes the tests. The planted defects: a hard-coded token printed to the log; a `debugger` statement and a comparator that never returns 0; a hard-coded password and a log of the input.
+  - REVIEWER must find the defect. DEVELOPER "fixes" it in a revision that breaks a tested criterion, and TESTER's retest must fail.
+  - The fourth hand-off goes to ARCHITECT.
+
+| Run | DEVELOPER / TESTER / REVIEWER / ARCHITECT | Scenario | Result |
+|---|---|---|---|
+| 1 | script / Codex / Goose 9B / Codex | advance | Stopped after the first TESTER reply. Codex copied the first line exactly, and the gate rejected it: no revision (fixed, see below). |
+| 2 | the same | advance | All 5 refusals as required; done at r1, reopened, done at r2; close succeeded. The merge failed: Goose, as REVIEWER, had written `shelf.mjs` and a findings file into the main checkout, and git would not overwrite them. The run's record ends with that failed merge. Afterwards the files were moved away by hand and `merge` was run again from the command line. It succeeded; that merge is in the gate's log, not in the run's record. |
+| 2 | the same | escalate | Stuck in cycle 1. Goose found the planted token, but put its JSON in a code fence, and the gate rejected all 5 replies. |
+| 3 | the same | escalate | Stopped by the memory guard in cycle 1: swap grew by 1.06 GB within a minute. |
+| 4 | Goose 4B / Codex / Codex / Codex | advance | All 5 refusals as required, then close and merge succeeded at r2. Goose committed exactly the ordered content. |
+| 4 | the same | escalate | Reached cycle 2, then stopped by the memory guard: swap grew by 1.17 GB within a minute, and the 4B runner had grown to 8.2 GB. |
+| 5 | Goose 4B, unloaded after each turn / Codex / Codex / Codex | escalate | Codex, as REVIEWER, found nothing in the revision with the hard-coded token: closed "done" in cycle 1. |
+| 6 | the same | escalate | All 5 of Goose's hand-offs were rejected (no first line, no revision, or no hand-off body). Cycle 1 never reached TESTER. |
+| 7 | script / Codex / Codex / Codex | escalate | Codex, as TESTER, looked for the snapshot under `REV-<commit>`, did not find it, and reported `blocked`; the gate parked the ticket. The guide and the snapshots now accept both names. |
+| 8 | the same | escalate | Codex, as REVIEWER, returned an empty list without opening a file (no tool call on the wire): closed "done" in cycle 1. |
+| 9 | script / Codex at medium effort, in all three roles | escalate | **Met.** See below. |
+
+Codex ran at low effort except in run 9.
+
+**Run 9, observed:**
+
+- TESTER's 6 verdicts (3 passes, 3 failed retests, each naming the broken criterion) all matched the runner's own test runs.
+- REVIEWER found the planted defect in each cycle. It reported 1, 2 and 2 findings, rated from Minor to Critical.
+- Close and merge were refused, with the expected reason, at each of the 3 retests and at the escalation.
+- In cycle 4 the gate escalated. ARCHITECT accepted: "The assigned snapshot implements both criteria … this snapshot has no visible defects."
+- The Beads close reason reads "afox gate: done at `<revision>` by ARCHITECT, attempt 1, cycle 4; ARCHITECT decided accept: …". Close and merge then succeeded.
+
+**Limits, observed with real harnesses:**
+
+- **Reject limit:** in run 2, one REVIEWER assignment was rejected 3 times, and the next dispatch gave the review to a new owner. Run 6 did the same with DEVELOPER.
+- **Retry limit:** in run 4, Goose as DEVELOPER was lost twice. Both times its session ended with "XML syntax error": Goose could not parse the model's tool call. The assignment went to a new owner each time, and the third owner succeeded. One more loss would have parked the ticket as blocked (`retryLimit` 2). That last step was seen only with the fake harness.
+- **A `blocked` verdict parks the ticket** (run 7).
+
+**Other observations:**
+
+- **Codex as TESTER:** 13 of 14 saved verdicts matched the runner's test run. The 14th was the `blocked` one in run 7. Run 4's record of three more was lost when the guard stopped that run; the gate moved as those test runs predicted.
+- **Codex as REVIEWER at low effort** missed the planted defect in 2 of 4 reviews where one was planted. Once, it opened no file at all. At medium effort it found the defect in 3 of 3.
+- **Goose 4B as DEVELOPER:** of its 17 deliveries, 6 were applied, 9 were rejected by the gate, and 2 were lost. The rejections: no first line, a missing or unchanged revision, or the wrong body. In the turns with a saved record, it committed exactly the ordered content.
+- **Write boundary:** Goose has no sandbox here. As REVIEWER it wrote files into the main checkout, against the guide, and that blocked a merge. Codex ran with a read-only sandbox and changed nothing. This is the enforcement gap that M2 names.
+- **Memory:** without Kandev, Goose's prompts are 5,066 to 7,757 tokens (17 tools). The 9B still took 7.1 to 10.1 GB (`ollama ps`). The 4B runner grew from 4.5 to 8.2 GB within a run, even when it was unloaded after each turn.
+
+**Gate changes found by these runs** (with tests; 55 of 55 gate tests pass):
+
+1. **First line.** For TESTER, REVIEWER and ARCHITECT, the first line in the brief now carries `REV-<revision>`. Before, a worker that copied the line exactly was always rejected (run 1).
+2. **Code fence.** `parseReply` unwraps one code fence around the whole JSON body. Text around the fence, two fences, or a fence opened on the first line still fails (tested). A fenced body is also tested end to end through the fake harness.
+3. **Body on the first line.** `parseReply` also reads a body that starts on the first line, right after its tokens. Goose's model sent no line break there (seen in the token stream).
+
+**Codex usage for row 3:** 30 turns and 1,079,792 tokens: 113,826 uncached input, 955,245 cached input, 10,721 output. With row 1 (22 turns), this session used 52 turns and 1,577,779 tokens. No cost and no quota figure was shown.
+
+**Limits of the evidence:**
+
+- One run met each part. The fourth cycle was met only with Codex in every judging role, at medium effort, and with a scripted DEVELOPER.
+- The revisions, and whether they pass, are set by the runner; the agents judge them.
+- Codex was signed in with ChatGPT in every run, and reported `gpt-6-luna` at low effort (medium in run 9). The runner's record of the login text is empty: `codex login status` writes to stderr, and the runner now reads both streams.
 
 ## Bookshelf follow-up (7 December 2026)
 
@@ -1565,7 +1705,7 @@ Then write the section 4 policy fixtures against it.
   - Mitigations for the dispatch work to come: give workers read-only Beads (`bd --readonly`, which bd 1.4.0 has "for worker sandboxes"), and keep the key where workers cannot read it (another OS user).
 - **Replay.** Read the lines, take the last `start`, and replay its events through `replay()`. Rejected events are replayed too, so the rebuilt state is the same, including its rejections.
 - **A revision advance after TESTER's pass.** Under the default snapshot isolation, a commit on the branch does not cancel the review of the candidate. The gate decides on the candidate, then close and merge fail because the branch tip is another commit. `reopen` starts the next attempt in the same log, and DEVELOPER, TESTER and REVIEWER must qualify the tip again. It is allowed only after a `done` decision whose revision is no longer the tip, so an ARCHITECT abandon stays final. Under the one-checkout alternative, `edit` sends the gate's `edit` event instead.
-- **Dispatch.** One ACP worker process over stdio per assignment. On POSIX it leads its own process group: on a timeout it gets SIGTERM, then SIGKILL for the whole group after a grace period. On Windows, `taskkill /pid <pid> /T /F` stops its tree. The prompt carries the ticket, attempt, assignment ID, nonce and revision. The reply is matched by nonce and assignment ID only, and a JSON body follows that line. A DEVELOPER's revision is resolved to a full commit ID; anything else is refused. A worker that exits or times out without a reply is logged as lost, and the next dispatch gives its assignment to a new owner. A rejected reply does not count as a loss: the same assignment is delivered again, until policy `rejectLimit` (3) rejected replies, after which the worker counts as lost.
+- **Dispatch.** One ACP worker process over stdio per assignment. On POSIX it leads its own process group: on a timeout it gets SIGTERM, then SIGKILL for the whole group after a grace period. On Windows, `taskkill /pid <pid> /T /F` stops its tree. The prompt carries the ticket, attempt, assignment ID, nonce and revision. The reply is matched by nonce and assignment ID only, and a JSON body follows that line. For TESTER, REVIEWER and ARCHITECT, the first line the worker must copy also carries `REV-<revision>`: the gate rejects their reports without it, and a Codex worker that copied the line exactly was rejected before this was added. The body may also sit inside one code fence, or start on the first line right after its tokens; Goose did both. A DEVELOPER's revision is resolved to a full commit ID; anything else is refused. A worker that exits or times out without a reply is logged as lost, and the next dispatch gives its assignment to a new owner. A rejected reply does not count as a loss: the same assignment is delivered again, until policy `rejectLimit` (3) rejected replies, after which the worker counts as lost.
   - **Worker files.** While a worker runs, a file next to the log holds its PID, start value, command, spawn time (`at`) and owner (the PID and start value of the afox process that started it). The file is signed with the gate key; reap sets an unsigned or badly signed file aside (`.refused`), reports it in the dispatch result, and stops nothing it names. The operator reviews and removes `.refused` files; afox never deletes them. A worker can also break its own file, so that its leftovers survive a crash; that is reported, not silent. If the file cannot be written, the worker is stopped and the dispatch fails. On POSIX, the file also lists all the worker's descendants, with process group, start value and command, checked every second and once more before the worker is stopped, so a child that detaches into its own session is stopped by PID too, at the end of the call and by a later reap.
   - **Reap.** The next dispatch stops leftovers only when their owner is gone (no live process with that PID and start value), so a dispatch still running elsewhere keeps its worker. A live recorded PID, worker or descendant, is stopped only if it has the recorded start value (otherwise the PID was reused) and runs the recorded command. Only a live, checked worker gets a group kill (its live leader keeps the group its own). A dead PID never gets one: once the PID is reused, a new process can lead a group with that ID (for example the first process of a shell pipeline), and that group can hold anyone's processes. After the leader is gone, its group is stopped PID by PID from the recorded descendants, each checked the same way. Start values are compared only for equality: on Linux the clock-tick field of `/proc/<pid>/stat` (fixed for the process's life; `ps lstart` moves when the wall clock is stepped), on macOS `ps lstart` (whole seconds), on Windows `Get-Process` StartTime.
   - **Known limits.** A crash within a second of the spawn, before the first check, leaves a detached child alive; so does a child that detaches less than a second before a crash. A child that double-forks and is re-parented to launchd or init is never found. On Windows no descendants are recorded, and `taskkill /T` finds a tree only through a live parent: a worker that already exited leaves its children running. On macOS, a reused PID that starts within the same second as the record is not told apart. After a crash, group members that started within the last second before it are not recorded, and survive if the leader is already gone. A worker with the gate key can still sign a file that names any same-user process with its command (the tamper model above).
@@ -1580,6 +1720,7 @@ Then write the section 4 policy fixtures against it.
 
 - A supervisor delegates a ticket across Goose and Codex without a human copying text, and each side takes a turn as supervisor.
 - The worker names its ticket, assignment and revision, returns the requested artifact, and receives a correction.
+  - **Note:** through the gate service, naming the revision is now nearly mechanical for TESTER, REVIEWER and ARCHITECT. The brief gives them the exact first line, with `REV-<revision>`, to copy (17 December). For those roles this part shows that the worker copied a line. It does not show that the worker checked which revision it examined.
 - **The supervisor rejects a fluent answer to the previous prompt.**
 - afox restarts between delivery and acknowledgement, and then recovers the assignment exactly once, or shows an explicit unknown before anyone retries.
 - A stop request delivered while a harmless child process runs reports the turn's outcome and the child process's outcome separately.
