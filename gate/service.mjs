@@ -1,12 +1,13 @@
 // afox's gate service: the gate's append-only log, ACP dispatch, and the close and merge checks (PLAN.md M2).
 
 import { spawnSync } from 'node:child_process'
-import { createHmac, randomBytes } from 'node:crypto'
-import { closeSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs'
-import { homedir } from 'node:os'
+import { createHash, createHmac, randomBytes } from 'node:crypto'
+import { closeSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs'
+import { homedir, userInfo } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
+import { createInterface } from 'node:readline/promises'
 import { fileURLToPath } from 'node:url'
-import { askOnce, stopTree } from './acp.mjs'
+import { askOnce, descendants, startedAt, startTimes, stopProcess, stopTree } from './acp.mjs'
 import { POLICY, apply, canClose, createTicket, mergeCheck, needs, replay } from './gate.mjs'
 
 // --- processes ------------------------------------------------------------------
@@ -116,34 +117,95 @@ function alive(pid) {
   try { process.kill(pid, 0); return true } catch (e) { return e.code === 'EPERM' }
 }
 
+let own
+const self = () => (own ??= { pid: process.pid, started: startedAt(process.pid) })
+
+// The same PID and start time: the same process, not a later one that reuses the PID. An unreadable start time counts as the same.
+function running(pid, started) {
+  if (!alive(pid)) return false
+  if (started == null) return true
+  const now = startedAt(pid)
+  return now == null || now === started
+}
+
+const holderOf = (text) => {
+  const [pid, started] = String(text).trim().split(' ').map(Number)
+  return { pid: pid || null, started: Number.isFinite(started) ? started : null }
+}
+
+// A close in progress holds the lock between resolving the gate and closing the ticket.
+function lockedByLiveProcess(file) {
+  let text
+  try { text = readFileSync(`${file}.lock`, 'utf8') } catch { return false }
+  const h = holderOf(text)
+  return Boolean(h.pid) && running(h.pid, h.started)
+}
+
+// One marker per dead holder serializes takeovers, and rename replaces the lock file, so it is never missing.
+const takeoverMarker = (path, text) => `${path}.takeover-${createHash('sha256').update(text).digest('hex').slice(0, 16)}`
+
+function takeOver(path, text, mine) {
+  const marker = takeoverMarker(path, text)
+  try { closeSync(openSync(marker, 'wx')) } catch (e) { if (e.code === 'EEXIST') return false; throw e }
+  try {
+    let now
+    try { now = readFileSync(path, 'utf8') } catch { return false }
+    if (now !== text) return false
+    const tmp = `${path}.${process.pid}.tmp`
+    writeFileSync(tmp, mine)
+    renameSync(tmp, path)
+    return true
+  } finally {
+    unlinkSync(marker)
+  }
+}
+
 function lock(file) {
   const path = `${file}.lock`
-  let pid = NaN
+  const mine = `${self().pid} ${self().started ?? ''}`.trim()
+  const unlock = () => { try { if (readFileSync(path, 'utf8') === mine) unlinkSync(path) } catch {} }
+  let holder = { pid: null }
+  let text
+  let checked = null
   for (let i = 0; i < 600; i++) {
     try {
       const fd = openSync(path, 'wx')
-      writeSync(fd, String(process.pid))
+      writeSync(fd, mine)
       closeSync(fd)
-      return () => unlinkSync(path)
+      return { unlock }
     } catch (e) {
       if (e.code !== 'EEXIST') throw e
     }
-    try { pid = Number(readFileSync(path, 'utf8')) } catch { pid = NaN }
-    if (pid && !alive(pid)) throw new Error(`the gate log is locked by process ${pid}, which is gone; remove ${path}`)
+    try { text = readFileSync(path, 'utf8') } catch { continue }
+    holder = holderOf(text)
+    // A start-time read starts ps or PowerShell: once per holder and second, while alive() is a cheap signal.
+    if (holder.pid && (checked?.text !== text || Date.now() - checked.at >= 1_000)) checked = { text, at: Date.now(), live: running(holder.pid, holder.started) }
+    if (holder.pid && !(checked.live && alive(holder.pid)) && takeOver(path, text, mine)) return { unlock, takenFrom: holder }
     sleep(50)
   }
-  throw new Error(`the gate log is locked by running process ${pid || 'unknown'}; try again later`)
+  if (text !== undefined && existsSync(takeoverMarker(path, text))) throw new Error(`the gate log lock is held by process ${holder.pid}, which is gone, and a writer died while taking it over; remove ${path} and ${takeoverMarker(path, text)}`)
+  throw new Error(`the gate log is locked by running process ${holder.pid || 'unknown'}; try again later`)
+}
+
+// A close that died after resolving the Beads gate leaves the ticket closable by plain bd close; every write re-opens that gate first.
+function reopenInterrupted(repo, bdArgs, records) {
+  if (lastClose(records)?.intent !== true || closedInBeads(records)) return null
+  const st = startOf(records)
+  const b = beadsView(repo, bdArgs, st.ticket, st.beadsGate)
+  if (b.ticket === 'closed' || b.gate !== 'closed') return null
+  bd(repo, bdArgs, ['reopen', st.beadsGate])
+  return st.beadsGate
 }
 
 // fn runs under the lock; a line after the anchored head blocks every write but `anchor`, so none is anchored unexamined.
 function withLog({ repo, ticket, bdArgs = [] }, fn, { allowUnanchored = false } = {}) {
   const file = logPath(repo, ticket)
   mkdirSync(dirname(file), { recursive: true })
-  const unlock = lock(file)
+  const { unlock, takenFrom } = lock(file)
   try {
     const records = readLog(file)
     const unanchored = checkAnchor(records, readAnchor(repo, bdArgs, ticket), file)
-    if (unanchored && !allowUnanchored) throw new Error(`the gate log has ${unanchored} line after the head anchored in Beads (a crash, or a forged line); check it with status, then run anchor`)
+    const reopenedGate = reopenInterrupted(repo, bdArgs, records.slice(0, records.length - unanchored))
     const append = (record) => {
       const line = { seq: records.length, prev: records.at(-1)?.hash ?? null, at: new Date().toISOString(), ...record }
       const full = { ...line, hash: mac(JSON.stringify(line)) }
@@ -152,7 +214,17 @@ function withLog({ repo, ticket, bdArgs = [] }, fn, { allowUnanchored = false } 
       records.push(full)
       bd(repo, bdArgs, ['kv', 'set', anchorKey(ticket), `${full.seq} ${full.hash}`])
     }
-    return fn({ records, append, file })
+    const notes = [
+      ...(takenFrom ? [{ kind: 'action', action: 'lock-takeover', ok: true, from: takenFrom }] : []),
+      ...(reopenedGate ? [{ kind: 'action', action: 'reopen-gate', ok: true, gate: reopenedGate, reason: 'resolved by an interrupted close' }] : []),
+    ]
+    if (unanchored) {
+      for (const n of notes) console.error(`afox gate: ${JSON.stringify(n)} (not logged: the log has an unanchored line)`)
+      if (!allowUnanchored) throw new Error(`the gate log has ${unanchored} line after the head anchored in Beads (a crash, or a forged line); check it with status, then run anchor`)
+    } else {
+      for (const n of notes) append(n)
+    }
+    return fn({ records, append, file, reopenedGate, takenFrom })
   } finally {
     unlock()
   }
@@ -274,39 +346,94 @@ function normalise(repo, report) {
 // --- workers left by a crashed afox ----------------------------------------------
 const workerFile = (ctx, pid) => join(dirname(logPath(ctx.repo, ctx.ticket)), `${ctx.ticket}.worker-${pid}.json`)
 
+// command is the worker's argv, or a descendant's args as ps printed them.
 function runs(pid, command) {
   if (process.platform === 'win32') {
+    if (!Array.isArray(command)) return false
     const image = `"${basename(command[0]).toLowerCase().replace(/\.exe$/, '')}.exe"`
     return run('tasklist', ['/FI', `PID eq ${pid}`, '/FO', 'CSV', '/NH']).out.toLowerCase().includes(image)
   }
-  return run('ps', ['-ww', '-o', 'args=', '-p', String(pid)]).out === command.join(' ')
+  return run('ps', ['-ww', '-o', 'args=', '-p', String(pid)]).out === (Array.isArray(command) ? command.join(' ') : command)
 }
 
-// A live PID is stopped only if it still runs the recorded command; a dead leader's POSIX group can only hold its own orphans.
+// Signed with the gate key, so a forged file cannot name a process for reap to kill.
+function writeWorker(file, w) {
+  const tmp = `${file}.tmp`
+  writeFileSync(tmp, JSON.stringify({ ...w, hash: mac(JSON.stringify(w)) }))
+  renameSync(tmp, file) // reap never reads half a file
+}
+
+function readWorker(path) {
+  let w
+  try { w = JSON.parse(readFileSync(path, 'utf8')) } catch { return { reason: 'unreadable' } }
+  const { hash, ...rest } = w ?? {}
+  if (typeof hash !== 'string') return { reason: 'unsigned' }
+  return hash === mac(JSON.stringify(rest)) ? { w: rest } : { reason: 'badly signed (forged, or another gate key)' }
+}
+
+// The same process: alive, with the recorded start value and command.
+const same = (pid, started, command) => Boolean(pid) && started != null && alive(pid) && startedAt(pid) === started && runs(pid, command)
+
+// Never a group kill for a dead PID: once reused, its group can hold anyone's processes. A live, checked leader's group is its own.
+function stopIfOurs(pid, started, command, { leader = false } = {}) {
+  if (!same(pid, started, command)) return false
+  if (leader) stopProcess(pid)
+  else if (process.platform === 'win32') stopTree(pid)
+  else { try { process.kill(pid, 'SIGKILL') } catch {} }
+  return true
+}
+
+// Workers whose afox is gone: the worker, then its recorded descendants. An unsigned or badly signed file is set aside, and nothing it names is stopped.
 export function reap(ctx) {
   const dir = dirname(logPath(ctx.repo, ctx.ticket))
   const prefix = `${ctx.ticket}.worker-`
   const stopped = []
-  if (!existsSync(dir)) return stopped
+  const refused = []
+  if (!existsSync(dir)) return { stopped, refused }
   for (const name of readdirSync(dir).filter((n) => n.startsWith(prefix) && n.endsWith('.json'))) {
     const path = join(dir, name)
-    let w
-    try { w = JSON.parse(readFileSync(path, 'utf8')) } catch { w = null }
-    const ours = Boolean(w?.pid) && (alive(w.pid) ? runs(w.pid, w.command) : process.platform !== 'win32')
-    if (ours) { stopTree(w.pid); stopped.push(w.pid) }
+    const { w, reason } = readWorker(path)
+    if (!w) { renameSync(path, `${path}.refused`); refused.push({ file: `${path}.refused`, reason }); continue }
+    if (w.owner?.pid && running(w.owner.pid, w.owner.started)) continue // its dispatch is still running
+    const leaderStopped = stopIfOurs(w.pid, w.started, w.command, { leader: true })
+    if (leaderStopped) stopped.push(w.pid)
+    for (const d of w.descendants ?? []) {
+      if (leaderStopped && d.group === w.pid) continue // went with the leader's group
+      if (stopIfOurs(d.pid, d.started, d.args)) stopped.push(d.pid)
+    }
     unlinkSync(path)
   }
-  return stopped
+  return { stopped, refused }
 }
+
+// All descendants: detached ones escape the group kill, and after the leader dies its group is only stopped PID by PID.
+function watchDescendants(w, save) {
+  const known = new Set(w.descendants.map((d) => `${d.pid}@${d.started}@${d.args}`))
+  const check = () => {
+    const found = descendants(w.pid)
+    const times = startTimes(found.map((d) => d.pid))
+    const add = found.filter((d) => times.has(d.pid) && !known.has(`${d.pid}@${times.get(d.pid)}@${d.args}`)).map((d) => ({ pid: d.pid, group: d.group, started: times.get(d.pid), args: d.args }))
+    if (!add.length) return
+    for (const d of add) known.add(`${d.pid}@${d.started}@${d.args}`)
+    w.descendants.push(...add)
+    try { save() } catch {}
+  }
+  const timer = process.platform === 'win32' ? null : setInterval(check, DESCENDANT_CHECK_MS)
+  timer?.unref()
+  return { check, stop: () => clearInterval(timer) }
+}
+const DESCENDANT_CHECK_MS = 1_000
 
 // Only a lost worker, or one whose replies were rejected rejectLimit times, gets a successor (and counts toward the retry limit).
 export async function dispatch({ repo, ticket, bdArgs = [], agent, timeoutMs, killGraceMs }) {
   const ctx = { repo, ticket, bdArgs }
-  const leftovers = reap(ctx)
-  const { records, state } = load(ctx)
+  const { stopped: leftovers, refused } = reap(ctx)
+  const reaped = { leftovers, ...(refused.length ? { refusedWorkerFiles: refused } : {}) }
+  let { records, state } = load(ctx)
+  if (lastClose(records)?.intent === true) { withLog(ctx, () => {}); ({ records, state } = load(ctx)) } // re-opens a gate an interrupted close resolved
   const need = needs(state)
-  if (!need) return { outcome: 'closed', decision: state.decision, leftovers }
-  if (need.blocked) return { outcome: 'blocked', reason: need.blocked, leftovers }
+  if (!need) return { outcome: 'closed', decision: state.decision, ...reaped }
+  if (need.blocked) return { outcome: 'blocked', reason: need.blocked, ...reaped }
   const waiting = need.waitingOn[0]
   const spent = waiting && (lostBefore(records, waiting) || rejections(records, waiting) >= (state.policy.rejectLimit ?? Infinity))
   let s = state
@@ -319,30 +446,39 @@ export async function dispatch({ repo, ticket, bdArgs = [], agent, timeoutMs, ki
     const r = waiting
       ? record(ctx, { type: 'reassign', assignmentId: waiting, newAssignmentId: assignmentId, nonce })
       : record(ctx, { type: 'assign', role: need.role, requestId: `${need.stage}:c${need.cycle}:${need.revision ?? 'none'}:e${state.events.length}`, assignmentId, nonce })
-    if (!r.ok) return { outcome: 'rejected', reason: r.reason }
-    if (r.blocked) return { outcome: 'blocked', reason: r.state.blocked.reason }
+    if (!r.ok) return { outcome: 'rejected', reason: r.reason, ...reaped }
+    if (r.blocked) return { outcome: 'blocked', reason: r.state.blocked.reason, ...reaped }
     s = r.state
     a = r.assignment
   }
   let pidFile = null
+  let watch = null
+  let w = null
   const onSpawn = (pid) => {
-    pidFile = workerFile(ctx, pid)
-    writeFileSync(pidFile, JSON.stringify({ pid, command: agent, assignment: a.id, at: new Date().toISOString() }))
+    const file = workerFile(ctx, pid)
+    try {
+      w = { pid, started: startedAt(pid), command: agent, assignment: a.id, at: new Date().toISOString(), owner: self(), descendants: [] }
+      writeWorker(file, w)
+    } catch (e) { stopTree(pid); throw e }
+    pidFile = file
+    watch = watchDescendants(w, () => writeWorker(file, w))
   }
   let reply
   try {
-    reply = await askOnce({ command: agent, cwd: repo, prompt: brief(s, a), timeoutMs, killGraceMs, onSpawn })
+    reply = await askOnce({ command: agent, cwd: repo, prompt: brief(s, a), timeoutMs, killGraceMs, onSpawn, beforeStop: () => watch?.check() })
   } finally {
+    watch?.stop()
+    for (const d of w?.descendants ?? []) if (same(d.pid, d.started, d.args)) stopProcess(d.pid) // no worker outlives a call, detached children included
     if (pidFile) unlinkSync(pidFile)
   }
   if (reply.lost) {
     withLog(ctx, ({ append }) => append({ kind: 'action', action: 'dispatch', ok: false, lost: true, assignment: a.id, reason: reply.lost }))
-    return { outcome: 'lost', assignment: a.id, reason: reply.lost, leftovers }
+    return { outcome: 'lost', assignment: a.id, reason: reply.lost, ...reaped }
   }
   let report = { ...parseReply(reply.text, s), delivery: a.id }
   if (['develop', 'dispose'].includes(a.stage)) report = normalise(repo, report)
   const res = record(ctx, report)
-  return { outcome: res.ok ? 'applied' : 'rejected', assignment: a.id, reason: res.reason, phase: res.state.phase, leftovers }
+  return { outcome: res.ok ? 'applied' : 'rejected', assignment: a.id, reason: res.reason, phase: res.state.phase, ...reaped }
 }
 
 function closeReason(s) {
@@ -355,7 +491,7 @@ function closeReason(s) {
 // Intent is logged before Beads is touched, and a failed close re-opens the afox gate, so the ticket stays blocked.
 export function close(ctx) {
   const { repo, ticket, bdArgs = [] } = ctx
-  return withLog(ctx, ({ records, append }) => {
+  return withLog(ctx, ({ records, append, reopenedGate }) => {
     const s = stateOf(records)
     const st = startOf(records)
     const tip = tipOf(repo, st.branch)
@@ -368,10 +504,7 @@ export function close(ctx) {
     const interrupted = lastClose(records)?.intent === true
     const before = beadsView(repo, bdArgs, ticket, st.beadsGate)
     if (!check.ok) {
-      if (interrupted && before.ticket !== 'closed' && before.gate === 'closed') {
-        bd(repo, bdArgs, ['reopen', st.beadsGate]) // an interrupted close resolved it; the refusal must leave the ticket blocked
-        check = { ...check, reason: `${check.reason}; the afox gate ${st.beadsGate}, resolved by an interrupted close, was re-opened` }
-      }
+      if (reopenedGate) check = { ...check, reason: `${check.reason}; the afox gate ${reopenedGate}, resolved by an interrupted close, was re-opened` }
       outcome(false, { reason: check.reason })
       return check
     }
@@ -437,6 +570,8 @@ export function status(ctx) {
   if (!closedInBeads(records) && lastClose(records)?.intent !== true) {
     if (beads.ticket === 'closed') violation = 'closed outside the gate'
     else if (beads.gate !== 'open') violation = `the afox gate ${st.beadsGate} is ${beads.gate}, outside the gate`
+  } else if (!closedInBeads(records) && beads.ticket !== 'closed' && beads.gate === 'closed' && !lockedByLiveProcess(logPath(ctx.repo, ctx.ticket))) {
+    violation = `the afox gate ${st.beadsGate} was resolved by an interrupted close, so a plain bd close succeeds; the next gate command re-opens it`
   }
   return {
     ticket: s.ticket, branch: st.branch, attempt: s.attempt, phase: s.phase, cycle: s.cycle, candidate: s.candidate,
@@ -445,14 +580,36 @@ export function status(ctx) {
   }
 }
 
-// After a crash between a write and its anchor: the operator checks the extra line with status, then anchors it.
-export function anchor(ctx) {
-  return withLog(ctx, ({ records }) => {
+// After a crash between a write and its anchor. A same-user worker with the key can forge that line, so the operator confirms the exact line (its hash).
+export function anchor(ctx, { hash, confirmedBy } = {}) {
+  if (!hash || !confirmedBy) throw new Error('anchor needs the hash of the checked line and who confirmed it')
+  return withLog(ctx, ({ records, append }) => {
     const last = records.at(-1)
     if (!last) throw new Error('the gate log is empty')
+    if (last.hash !== hash) throw new Error(`the last line of the gate log is no longer the one confirmed (line ${last.seq + 1}); check it again`)
     bd(ctx.repo, ctx.bdArgs ?? [], ['kv', 'set', anchorKey(ctx.ticket), `${last.seq} ${last.hash}`])
-    return { ok: true, seq: last.seq, hash: last.hash }
+    append({ kind: 'action', action: 'anchor', ok: true, anchored: last.seq, confirmedBy })
+    return { ok: true, seq: last.seq, hash: last.hash, confirmedBy }
   }, { allowUnanchored: true })
+}
+
+// The CLI's anchor: show the line, then ask on a TTY; without one, only --yes confirms.
+export async function confirmAnchor(ctx, { yes = false, tty = Boolean(process.stdin.isTTY), ask = askTty } = {}) {
+  const { records, unanchored } = load(ctx)
+  if (!unanchored) return { ok: true, seq: records.at(-1)?.seq ?? null, unanchored: 0, reason: 'nothing to anchor' }
+  const line = records.at(-1)
+  const user = userInfo().username
+  let confirmedBy
+  if (yes) confirmedBy = `${user} (--yes)`
+  else if (!tty) throw new Error('anchor asks the operator to confirm the line on a terminal; without one, check the line with status and pass --yes')
+  else if (/^y(es)?$/i.test((await ask(`Line ${line.seq + 1} is not anchored in Beads:\n${JSON.stringify(line, null, 1)}\nA crash leaves such a line, and so can a forger with the gate key. Anchor it? [y/N] `)).trim())) confirmedBy = `${user} (terminal)`
+  else return { ok: false, reason: 'the operator did not confirm the line' }
+  return anchor(ctx, { hash: line.hash, confirmedBy })
+}
+
+async function askTty(question) {
+  const rl = createInterface({ input: process.stdin, output: process.stderr })
+  try { return await rl.question(question) } finally { rl.close() }
 }
 
 // --- CLI ------------------------------------------------------------------------
@@ -467,18 +624,22 @@ const USAGE = `usage: node gate/service.mjs <command> --repo <dir> --ticket <id>
   close                                         close the Beads ticket if the gate allows it
   merge    --into <branch>                      merge the ticket branch's tip into the checked-out branch
   status                                        the gate's state, cross-checked with Beads
-  anchor                                        anchor a line written just before a crash, after checking it with status
+  anchor   [--yes]                              show a line written just before a crash and anchor it once the operator
+                                                confirms it on the terminal; --yes confirms without one
   Every command takes --bd-arg <arg> (repeat), passed to every bd call.`
 
 const OPTIONS = { start: ['branch', 'criterion'], dispatch: ['agent', 'timeout-ms'], edit: ['revision'], unblock: [], reopen: [], close: [], merge: ['into'], status: [], anchor: [] }
+const FLAGS = { anchor: ['yes'] }
 
 function parseArgs(argv) {
   const [command, ...rest] = argv
   if (!OPTIONS[command]) throw new Error(USAGE)
   const allowed = ['repo', 'ticket', 'bd-arg', ...OPTIONS[command]]
+  const flags = FLAGS[command] ?? []
   const o = { command, criterion: [], 'bd-arg': [] }
   for (let i = 0; i < rest.length; i += 2) {
     const k = rest[i]?.startsWith('--') ? rest[i].slice(2) : null
+    if (k && flags.includes(k)) { o[k] = true; i -= 1; continue }
     if (!k || i + 1 >= rest.length) throw new Error(`expected --option value at ${rest[i]}`)
     if (!allowed.includes(k)) throw new Error(`${command} takes no --${k}\n${USAGE}`)
     if (Array.isArray(o[k])) o[k].push(rest[i + 1])
@@ -499,7 +660,7 @@ async function main(argv) {
     case 'close': return close(ctx)
     case 'merge': return merge({ ...ctx, into: o.into })
     case 'status': return status(ctx)
-    case 'anchor': return anchor(ctx)
+    case 'anchor': return confirmAnchor(ctx, { yes: o.yes === true })
   }
 }
 
