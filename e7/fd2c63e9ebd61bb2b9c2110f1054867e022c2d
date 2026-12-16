@@ -1,0 +1,35 @@
+qualify/kandev-bookshelf.mjs
+  s_f58c0d0d350d46::t_45e57da9d247dd 5-6
+  s_f58c0d0d350d46::t_d34255b34a77b9 102,104
+  s_f58c0d0d350d46::t_245bdfcfb85fe6 121
+  s_f58c0d0d350d46::t_c06e5c6cce9910 359-361
+  s_f58c0d0d350d46::t_cd204ff45e8906 140-143,147-148
+  s_f58c0d0d350d46::t_e5929ee241a55c 319
+  s_f58c0d0d350d46::t_f18884eba31084 266,270-272,282-284
+  s_f58c0d0d350d46::t_9655df840f463e 339,344
+  s_f58c0d0d350d46::t_daded30efbde19 159,164-166
+  s_f58c0d0d350d46::t_b0b0714354fe6d 74-77
+  s_f58c0d0d350d46::t_61434b91feec92 297
+  s_f58c0d0d350d46::t_aa11674d1f2469 285
+qualify/kandev-lib.mjs
+  s_f58c0d0d350d46::t_8775213238b1c6 66,71-72
+  s_f58c0d0d350d46::t_574a911ceb93d3 79-80
+PLAN.md
+  s_f58c0d0d350d46::t_1c6b234f3f9c38 978,980-986,990,993-994,999,1015-1018
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "e7fd2c63e9ebd61bb2b9c2110f1054867e022c2d",
+  "prompts": {},
+  "sessions": {
+    "s_f58c0d0d350d46": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "b586cf46-75de-4fd7-a017-c2ba9e0fa67e",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "teolin <85103697+teo-lin@users.noreply.github.com>"
+    }
+  }
+}
