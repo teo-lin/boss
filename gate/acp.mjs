@@ -5,20 +5,108 @@ import { readFileSync } from 'node:fs'
 
 const WINDOWS = process.platform === 'win32'
 
-// Windows has no process groups to signal: taskkill /T stops the worker's whole tree.
-export const killCommand = (pid) => ['taskkill', ['/pid', String(pid), '/T', '/F']]
+// Never /T: it follows ParentProcessId, which Windows leaves pointing at a dead parent's reused PID.
+export const killCommand = (pid) => ['taskkill', ['/PID', String(pid), '/F']]
 
-// Stops a worker and the children it started; on POSIX the worker leads its own process group.
-export function stopTree(pid, sig = 'SIGKILL', windows = WINDOWS) {
+export const processTableCommand = () => ['powershell', ['-NoProfile', '-NonInteractive', '-Command',
+  String.raw`[Console]::OutputEncoding = [Text.Encoding]::UTF8; Get-CimInstance Win32_Process | ForEach-Object { $d = $_.CreationDate; $t = if ($d) { $d.ToUniversalTime().ToString('o') } else { '' }; ($_.ProcessId, $_.ParentProcessId, $t, ($_.CommandLine -replace '[\r\n\t]', ' ')) -join [char]9 }`]]
+
+// Microseconds after the epoch, from ISO 8601 ('o') or WMI DMTF (yyyymmddHHMMSS.ffffff+UUU, offset in minutes); null if neither.
+export function parseCreationDate(text) {
+  const s = String(text ?? '').trim()
+  let m = s.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,7}))?(Z|[+-]\d{2}:\d{2})$/)
+  let offsetMin
+  if (m) offsetMin = m[8] === 'Z' ? 0 : (m[8][0] === '-' ? -1 : 1) * (Number(m[8].slice(1, 3)) * 60 + Number(m[8].slice(4, 6)))
+  else if ((m = s.match(/^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})\.(\d{6})([+-]\d{3})$/))) offsetMin = Number(m[8])
+  else return null
+  const [y, mo, d, h, mi, se] = m.slice(1, 7).map(Number)
+  if (mo < 1 || mo > 12 || d < 1 || d > 31 || h > 23 || mi > 59 || se > 59) return null
+  const micro = Number((m[7] ?? '').padEnd(6, '0').slice(0, 6))
+  return (Date.UTC(y, mo - 1, d, h, mi, se) - offsetMin * 60_000) * 1000 + micro
+}
+
+// The worker's descendants that are provably its own: each created after its parent. A process that cannot be checked is reported, never stopped.
+export function windowsTreeIn(table, root) {
+  const byPid = new Map()
+  const twice = new Set()
+  const children = new Map()
+  let malformed = 0
+  for (const line of String(table ?? '').replace(/^﻿/, '').split(/\r?\n/)) {
+    if (!line.trim()) continue
+    const [pidText, parentText, created, ...rest] = line.split('\t')
+    if (!/^\d+$/.test(pidText?.trim() ?? '') || !/^\d+$/.test(parentText?.trim() ?? '') || created === undefined) { malformed++; continue }
+    const p = { pid: Number(pidText), parent: Number(parentText), created: parseCreationDate(created), args: rest.join('\t').trim() }
+    if (byPid.has(p.pid)) twice.add(p.pid)
+    byPid.set(p.pid, p)
+    if (p.pid !== p.parent) children.set(p.parent, [...(children.get(p.parent) ?? []), p])
+  }
+  const kill = []
+  const foreign = []
+  const unverified = []
+  const rootPid = Number(root)
+  const rootRow = twice.has(rootPid) ? null : byPid.get(rootPid) ?? null
+  const rootCreated = rootRow?.created ?? null
+  const seen = new Set([rootPid])
+  for (const todo = [[rootPid, rootCreated]]; todo.length;) {
+    const [pid, created] = todo.shift()
+    for (const c of children.get(pid) ?? []) {
+      if (seen.has(c.pid)) continue
+      seen.add(c.pid)
+      const reason = created === null ? 'parent creation time unknown' : twice.has(c.pid) ? 'PID listed twice' : c.created === null ? 'creation time unreadable' : null
+      if (reason) unverified.push({ pid: c.pid, args: c.args, reason })
+      else if (c.created > created) { kill.push(c.pid); todo.push([c.pid, c.created]) }
+      else foreign.push({ pid: c.pid, args: c.args })
+    }
+  }
+  const state = twice.has(rootPid) ? 'listed twice' : !rootRow ? 'gone' : rootCreated === null ? 'creation time unreadable' : 'listed'
+  return { root: { state, created: rootCreated }, kill, foreign, unverified, malformed }
+}
+
+// What a Windows stop left running or could not check, or null; POSIX stops report nothing.
+export function stopProblems(report) {
+  if (!report) return null
+  const { worker, workerUnverified, unverified = [], malformed = 0, listFailed = false, killFailed = [] } = report
+  if (!workerUnverified && !unverified.length && !malformed && !listFailed && !killFailed.length) return null
+  return { worker, ...(workerUnverified ? { workerUnverified } : {}), ...(unverified.length ? { unverified } : {}), ...(malformed ? { malformed } : {}), ...(listFailed ? { listFailed } : {}), ...(killFailed.length ? { killFailed } : {}) }
+}
+
+// On Windows the worker must still have the start value started (ms, as startedAt gives it), or be pinned by an open handle of the caller.
+export function stopTree(pid, sig = 'SIGKILL', { windows = WINDOWS, run = spawnSync, started = null, pinned = false } = {}) {
   if (!pid) return
-  if (windows) { const [cmd, args] = killCommand(pid); spawnSync(cmd, args, { stdio: 'ignore' }); return }
-  try { process.kill(-pid, sig) } catch {}
+  if (!windows) { try { process.kill(-pid, sig) } catch {} return }
+  const [listCmd, listArgs] = processTableCommand()
+  let r
+  try { r = run(listCmd, listArgs, { encoding: 'utf8' }) } catch (e) { r = { error: e } }
+  const listed = r?.status === 0 && String(r.stdout ?? '').trim() !== ''
+  const tree = windowsTreeIn(listed ? r.stdout : '', pid)
+  const report = { worker: Number(pid), stopped: [], foreign: tree.foreign, unverified: tree.unverified, malformed: tree.malformed, listFailed: !listed, killFailed: [], workerUnverified: null }
+  let targets = []
+  if (!listed) {
+    if (pinned || started != null) targets = [pid] // checked by the caller; its children cannot be found
+    else report.workerUnverified = 'no start value to check'
+  } else if (tree.root.state === 'gone') targets = []
+  else if (tree.root.state !== 'listed') report.workerUnverified = tree.root.state
+  else if (started != null && Math.floor(tree.root.created / 1000) !== Number(started)) report.workerUnverified = 'another process now has this PID'
+  else if (started == null && !pinned) report.workerUnverified = 'no start value to check'
+  else targets = [pid, ...tree.kill]
+  if (report.workerUnverified) report.unverified = []
+  for (const p of targets) {
+    const [cmd, args] = killCommand(p)
+    let k
+    try { k = run(cmd, args, { stdio: 'ignore' }) } catch (e) { k = { error: e } }
+    if (k?.error || k?.status !== 0) report.killFailed.push(Number(p))
+    else report.stopped.push(Number(p))
+  }
+  const problems = stopProblems(report)
+  if (problems) process.stderr.write(`gate: Windows stop left processes it could not verify or stop: ${JSON.stringify(problems)}\n`)
+  return report
 }
 
 // Stops one process that may have left the worker's group, and the group it leads, if any.
-export function stopProcess(pid, windows = WINDOWS) {
-  stopTree(pid, 'SIGKILL', windows)
+export function stopProcess(pid, { windows = WINDOWS, started = null, run } = {}) {
+  const report = stopTree(pid, 'SIGKILL', { windows, started, ...(run ? { run } : {}) })
   if (!windows) { try { process.kill(pid, 'SIGKILL') } catch {} }
+  return report
 }
 
 // Start times tell a process from a later one that reuses its PID; ps prints them in UTC to whole seconds.
@@ -89,16 +177,19 @@ export function askOnce({ command, cwd, prompt, timeoutMs = 120_000, killGraceMs
     let id = 0
     let text = ''
     let done = false
-    const signal = (sig) => stopTree(p.pid, sig)
+    const notStopped = []
+    // pinned: Node holds the child's process handle until its exit is handled, and stopTree is synchronous, so the PID cannot be reused meanwhile.
+    const signal = (sig) => { const left = stopProblems(stopTree(p.pid, sig, { pinned: true })); if (left) notStopped.push(left) }
+    const settle = (result) => resolve(notStopped.length ? { ...result, notStopped } : result)
 
     const finish = (result) => {
       if (done) return
       done = true
       clearTimeout(timer)
       try { beforeStop?.() } catch {}
-      if (!p.pid || p.exitCode !== null || p.signalCode !== null) { if (!WINDOWS) signal('SIGKILL'); return resolve(result) }
+      if (!p.pid || p.exitCode !== null || p.signalCode !== null) { if (!WINDOWS) signal('SIGKILL'); return settle(result) }
       const hard = setTimeout(() => signal('SIGKILL'), killGraceMs)
-      p.once('exit', () => { clearTimeout(hard); if (!WINDOWS) signal('SIGKILL'); resolve(result) }) // the group may outlive its leader
+      p.once('exit', () => { clearTimeout(hard); if (!WINDOWS) signal('SIGKILL'); settle(result) }) // the group may outlive its leader
       p.stdin.end()
       signal('SIGTERM')
     }

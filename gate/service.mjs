@@ -7,7 +7,7 @@ import { homedir, userInfo } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { createInterface } from 'node:readline/promises'
 import { fileURLToPath } from 'node:url'
-import { askOnce, descendants, startedAt, startTimes, stopProcess, stopTree } from './acp.mjs'
+import { askOnce, descendants, startedAt, startTimes, stopProblems, stopProcess, stopTree } from './acp.mjs'
 import { POLICY, apply, canClose, createTicket, mergeCheck, needs, replay } from './gate.mjs'
 
 // --- processes ------------------------------------------------------------------
@@ -381,11 +381,14 @@ function readWorker(path) {
 const same = (pid, started, command) => Boolean(pid) && started != null && alive(pid) && startedAt(pid) === started && runs(pid, command)
 
 // Never a group kill for a dead PID: once reused, its group can hold anyone's processes. A live, checked leader's group is its own.
-function stopIfOurs(pid, started, command, { leader = false } = {}) {
+function stopIfOurs(pid, started, command, { leader = false, notStopped = [] } = {}) {
   if (!same(pid, started, command)) return false
-  if (leader) stopProcess(pid)
-  else if (process.platform === 'win32') stopTree(pid)
+  let report
+  if (leader) report = stopProcess(pid, { started })
+  else if (process.platform === 'win32') report = stopTree(pid, 'SIGKILL', { started })
   else { try { process.kill(pid, 'SIGKILL') } catch {} }
+  const left = stopProblems(report)
+  if (left) notStopped.push(left)
   return true
 }
 
@@ -395,21 +398,22 @@ export function reap(ctx) {
   const prefix = `${ctx.ticket}.worker-`
   const stopped = []
   const refused = []
-  if (!existsSync(dir)) return { stopped, refused }
+  const notStopped = []
+  if (!existsSync(dir)) return { stopped, refused, notStopped }
   for (const name of readdirSync(dir).filter((n) => n.startsWith(prefix) && n.endsWith('.json'))) {
     const path = join(dir, name)
     const { w, reason } = readWorker(path)
     if (!w) { renameSync(path, `${path}.refused`); refused.push({ file: `${path}.refused`, reason }); continue }
     if (w.owner?.pid && running(w.owner.pid, w.owner.started)) continue // its dispatch is still running
-    const leaderStopped = stopIfOurs(w.pid, w.started, w.command, { leader: true })
+    const leaderStopped = stopIfOurs(w.pid, w.started, w.command, { leader: true, notStopped })
     if (leaderStopped) stopped.push(w.pid)
     for (const d of w.descendants ?? []) {
       if (leaderStopped && d.group === w.pid) continue // went with the leader's group
-      if (stopIfOurs(d.pid, d.started, d.args)) stopped.push(d.pid)
+      if (stopIfOurs(d.pid, d.started, d.args, { notStopped })) stopped.push(d.pid)
     }
     unlinkSync(path)
   }
-  return { stopped, refused }
+  return { stopped, refused, notStopped }
 }
 
 // All descendants: detached ones escape the group kill, and after the leader dies its group is only stopped PID by PID.
@@ -433,13 +437,14 @@ const DESCENDANT_CHECK_MS = 1_000
 // Only a lost worker, or one whose replies were rejected rejectLimit times, gets a successor (and counts toward the retry limit).
 export async function dispatch({ repo, ticket, bdArgs = [], agent, timeoutMs, killGraceMs }) {
   const ctx = { repo, ticket, bdArgs }
-  const { stopped: leftovers, refused } = reap(ctx)
+  const { stopped: leftovers, refused, notStopped } = reap(ctx)
   const reaped = { leftovers, ...(refused.length ? { refusedWorkerFiles: refused } : {}) }
+  const notStoppedOut = () => (notStopped.length ? { notStopped } : {})
   let { records, state } = load(ctx)
   if (lastClose(records)?.intent === true) { withLog(ctx, () => {}); ({ records, state } = load(ctx)) } // re-opens a gate an interrupted close resolved
   const need = needs(state)
-  if (!need) return { outcome: 'closed', decision: state.decision, ...reaped }
-  if (need.blocked) return { outcome: 'blocked', reason: need.blocked, ...reaped }
+  if (!need) return { outcome: 'closed', decision: state.decision, ...reaped, ...notStoppedOut() }
+  if (need.blocked) return { outcome: 'blocked', reason: need.blocked, ...reaped, ...notStoppedOut() }
   const waiting = need.waitingOn[0]
   const spent = waiting && (lostBefore(records, waiting) || rejections(records, waiting) >= (state.policy.rejectLimit ?? Infinity))
   let s = state
@@ -452,8 +457,8 @@ export async function dispatch({ repo, ticket, bdArgs = [], agent, timeoutMs, ki
     const r = waiting
       ? record(ctx, { type: 'reassign', assignmentId: waiting, newAssignmentId: assignmentId, nonce })
       : record(ctx, { type: 'assign', role: need.role, requestId: `${need.stage}:c${need.cycle}:${need.revision ?? 'none'}:e${state.events.length}`, assignmentId, nonce })
-    if (!r.ok) return { outcome: 'rejected', reason: r.reason, ...reaped }
-    if (r.blocked) return { outcome: 'blocked', reason: r.state.blocked.reason, ...reaped }
+    if (!r.ok) return { outcome: 'rejected', reason: r.reason, ...reaped, ...notStoppedOut() }
+    if (r.blocked) return { outcome: 'blocked', reason: r.state.blocked.reason, ...reaped, ...notStoppedOut() }
     s = r.state
     a = r.assignment
   }
@@ -465,7 +470,7 @@ export async function dispatch({ repo, ticket, bdArgs = [], agent, timeoutMs, ki
     try {
       w = { pid, started: startedAt(pid), command: agent, assignment: a.id, at: new Date().toISOString(), owner: self(), descendants: [] }
       writeWorker(file, w)
-    } catch (e) { stopTree(pid); throw e }
+    } catch (e) { stopTree(pid, 'SIGKILL', { pinned: true }); throw e } // askOnce still holds the worker's handle
     pidFile = file
     watch = watchDescendants(w, () => writeWorker(file, w))
   }
@@ -474,17 +479,22 @@ export async function dispatch({ repo, ticket, bdArgs = [], agent, timeoutMs, ki
     reply = await askOnce({ command: agent, cwd: repo, prompt: brief(s, a), timeoutMs, killGraceMs, onSpawn, beforeStop: () => watch?.check() })
   } finally {
     watch?.stop()
-    for (const d of w?.descendants ?? []) if (same(d.pid, d.started, d.args)) stopProcess(d.pid) // no worker outlives a call, detached children included
+    for (const d of w?.descendants ?? []) {
+      if (!same(d.pid, d.started, d.args)) continue
+      const left = stopProblems(stopProcess(d.pid, { started: d.started })) // no worker outlives a call, detached children included
+      if (left) notStopped.push(left)
+    }
     if (pidFile) unlinkSync(pidFile)
   }
+  if (reply.notStopped) notStopped.push(...reply.notStopped)
   if (reply.lost) {
     withLog(ctx, ({ append }) => append({ kind: 'action', action: 'dispatch', ok: false, lost: true, assignment: a.id, reason: reply.lost }))
-    return { outcome: 'lost', assignment: a.id, reason: reply.lost, ...reaped }
+    return { outcome: 'lost', assignment: a.id, reason: reply.lost, ...reaped, ...notStoppedOut() }
   }
   let report = { ...parseReply(reply.text, s), delivery: a.id }
   if (['develop', 'dispose'].includes(a.stage)) report = normalise(repo, report)
   const res = record(ctx, report)
-  return { outcome: res.ok ? 'applied' : 'rejected', assignment: a.id, reason: res.reason, phase: res.state.phase, ...reaped }
+  return { outcome: res.ok ? 'applied' : 'rejected', assignment: a.id, reason: res.reason, phase: res.state.phase, ...reaped, ...notStoppedOut() }
 }
 
 function closeReason(s) {
