@@ -317,9 +317,11 @@ export function kandevReply(list, marker) {
 }
 
 // The wire's record: chunks the agent streamed for the session/prompt that carries the marker.
-export function wireReply(wireDir, marker) {
+export function wireReply(wireDir, marker, { last = false } = {}) {
   const ev = wireEvents(wireDir)
-  const p = ev.find((e) => e.dir === 'in' && e.msg?.method === 'session/prompt' && JSON.stringify(e.msg.params).includes(marker))
+  const isPrompt = (e) => e.dir === 'in' && e.msg?.method === 'session/prompt' && JSON.stringify(e.msg.params).includes(marker)
+  // A redelivered assignment carries the same nonce, so its latest prompt is the one just answered.
+  const p = last ? ev.findLast(isPrompt) : ev.find(isPrompt)
   if (!p) return { found: false, text: '', stopReason: null }
   let text = '', stopReason = null, endAt = null
   for (const e of ev) {

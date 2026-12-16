@@ -310,7 +310,8 @@ export function brief(s, a) {
     `Acceptance criteria: ${s.criteria.join('; ')}`,
     ...(a.stage === 'dispose' ? [`Findings: ${JSON.stringify(s.findings)}`] : []),
     ...(a.stage === 'settle' ? [`Evidence so far: ${JSON.stringify(s.evidence)}`] : []),
-    `Reply with this first line exactly: ${a.nonce} ${a.id}`,
+    // report() rejects a reviewing stage's reply that does not name its revision, so the line the worker copies must carry it.
+    `Reply with this first line exactly: ${a.nonce} ${a.id}${a.revision && !['develop', 'dispose'].includes(a.stage) ? ` REV-${a.revision}` : ''}`,
     `Then one JSON object: ${BODY[a.stage]}`,
   ].join('\n')
 }
@@ -319,9 +320,14 @@ export function brief(s, a) {
 export function parseReply(text, s) {
   const lines = String(text).split('\n')
   const i = lines.findIndex((l) => /NONCE-[A-Z0-9]+/.test(l))
-  const head = i >= 0 ? lines[i] : ''
+  // A worker may start the body on the first line, right after its tokens.
+  const brace = i >= 0 ? lines[i].indexOf('{') : -1
+  const head = i < 0 ? '' : brace >= 0 ? lines[i].slice(0, brace) : lines[i]
+  // Models often fence the JSON although asked not to; one fence around the whole body is unwrapped, anything else still fails.
+  const bodyText = [brace >= 0 ? lines[i].slice(brace) : '', ...lines.slice(i + 1)].join('\n').trim()
+  const fenced = bodyText.match(/^```(?:json)?[ \t]*\n([\s\S]*)\n```$/)
   let body
-  try { body = JSON.parse(lines.slice(i + 1).join('\n')) } catch { body = null }
+  try { body = JSON.parse(fenced ? fenced[1] : bodyText) } catch { body = null }
   if (typeof body !== 'object' || body === null || Array.isArray(body)) body = {}
   const { revision = head.match(/\bREV-([0-9a-f]+)\b/)?.[1] ?? null, ticket = s.ticket, attempt = s.attempt, ...rest } = body
   return {

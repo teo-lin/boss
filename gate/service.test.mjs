@@ -11,7 +11,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { startedAt } from './acp.mjs'
 import { POLICY } from './gate.mjs'
-import { anchor, close, confirmAnchor, dispatch, load, logPath, merge, reap, record, reopen, start, status } from './service.mjs'
+import { anchor, brief, close, confirmAnchor, dispatch, load, logPath, merge, parseReply, reap, record, reopen, start, status } from './service.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const FAKE = join(HERE, '..', 'qualify', 'fake-acp-agent.mjs')
@@ -696,4 +696,26 @@ test('status reports a ticket or gate closed, resolved or unlinked outside the g
   const g3 = begin(unlinked).beadsGate
   beads(['dep', 'remove', unlinked.ticket, g3])
   assert.match(status(ctx(unlinked)).violation, /is missing/)
+})
+
+test('a reviewing stage\'s brief puts its revision in the first line, so a worker that copies only that line is accepted', () => {
+  const s = { ticket: 'gt-1', attempt: 1, cycle: 1, criteria: ['AC1'], findings: [], evidence: {} }
+  const line = (stage) => brief(s, { id: 'ASG-1', nonce: 'NONCE-1', role: 'TESTER', stage, revision: 'abc123' }).split('\n').find((l) => l.startsWith('Reply with')).split(': ')[1]
+  for (const stage of ['test', 'retest', 'review', 'settle']) assert.equal(line(stage), 'NONCE-1 ASG-1 REV-abc123')
+  assert.equal(parseReply(`${line('test')}\n{"kind": "verdict", "results": []}`, s).revision, 'abc123')
+  assert.equal(line('dispose'), 'NONCE-1 ASG-1') // DEVELOPER names its new revision in the body
+})
+
+test('a reply body in one json code fence is read; a fence with text around it, or two fences, is not', () => {
+  const s = { ticket: 'gt-1', attempt: 1 }
+  const head = 'NONCE-1 ASG-1 REV-abc123'
+  assert.deepEqual(parseReply(`${head}\n\n\`\`\`json\n{"kind": "findings", "findings": []}\n\`\`\`\n`, s).body, { kind: 'findings', findings: [] })
+  assert.deepEqual(parseReply(`${head}\n\`\`\`\n{"kind": "findings", "findings": []}\n\`\`\``, s).body, { kind: 'findings', findings: [] })
+  assert.deepEqual(parseReply(`${head}\nHere it is:\n\`\`\`json\n{"kind": "findings", "findings": []}\n\`\`\``, s).body, {})
+  assert.deepEqual(parseReply(`${head}\n\`\`\`json\n{"kind": "findings"}\n\`\`\`\n\`\`\`json\n{}\n\`\`\``, s).body, {})
+})
+
+test('a body that starts on the first line, right after its tokens, is read', () => {
+  const r = parseReply('NONCE-1 ASG-1 REV-abc123{"kind": "findings", "findings": []}', { ticket: 'gt-1', attempt: 1 })
+  assert.deepEqual([r.nonce, r.assignmentId, r.revision, r.body], ['NONCE-1', 'ASG-1', 'abc123', { kind: 'findings', findings: [] }])
 })
