@@ -260,3 +260,35 @@ roles:
   assert.deepEqual(sol.slice(0, 4), ['4', '-m', 'github-copilot/gpt-5.6-sol', '--prompt'])
   assert.deepEqual(opus.slice(0, 4), ['4', '-m', 'github-copilot/claude-opus-4.6', '--prompt'])
 })
+
+test('a partial session name is refused by launch, --cost and --release; a full name and an id still work', { skip: !hasTmux }, () => {
+  tmux('new-session', '-d', '-s', 'other', 'sleep 600')
+  tmux('new-session', '-d', '-s', '36', 'sleep 600')
+  for (const args of [['oth', dir], ['3', dir], ['--cost', 'oth'], ['--release', 'oth'], ['--release', '3']]) {
+    const r = fleet(...args)
+    assert.equal(r.status, 1, `${args}: ${r.stdout}`)
+    assert.match(r.stderr, new RegExp(`no tmux session '${args.at(args[0].startsWith('--') ? 1 : 0)}'`), String(args))
+  }
+  assert.equal(tmux('list-windows', '-a', '-F', '#{@afox_fleet}').stdout.trim().split('\n').filter((o) => o === '1').length, 0)
+  const id = tmux('display-message', '-p', '-t', '=other:', '#{session_id}').stdout.trim()
+  for (const name of ['other', id]) assert.match(fleet('--release', name).stdout, new RegExp(`no held panes in the fleet of session \\${id}`))
+})
+
+test('an INT that only reaches roles.mjs exits 130 without blaming roles.mjs', { skip: !hasTmux }, async () => {
+  // A background job's zsh ignores INT, but node resets it to default, so only roles.mjs dies.
+  const slow = join(dir, 'slownode')
+  mkdirSync(slow, { recursive: true })
+  writeFileSync(join(slow, 'delay.cjs'), 'Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 3000)\n')
+  writeFileSync(join(slow, 'node'), `#!/bin/sh\ncase "$1" in *roles.mjs) exec '${process.execPath}' --require '${join(slow, 'delay.cjs')}' "$@" ;; esac\nexec '${process.execPath}' "$@"\n`)
+  chmodSync(join(slow, 'node'), 0o755)
+  const out = join(dir, 'out', 'int')
+  const sh = spawn('sh', ['-c', '( "$0" t "$1"; echo "exit $?" ) > "$2" 2>&1 &', FLEET, dir, out],
+    { env: { ...env, PATH: `${slow}:${env.PATH}` }, cwd: dir, detached: true, stdio: 'ignore' })
+  await sleep(700)
+  process.kill(-sh.pid, 'SIGINT')
+  await until(() => /exit \d+/.test(readFileSync(out, 'utf8')), 'fleet.sh to exit')
+  const text = readFileSync(out, 'utf8')
+  assert.match(text, /exit 130/)
+  assert.doesNotMatch(text, /produced no roles/)
+  assert.equal(owned().length, 0)
+})

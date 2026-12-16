@@ -28,10 +28,10 @@ manifest_for() { print -r -- "$STATE_DIR/fleet-${1//[^A-Za-z0-9]/_}.json" }
 # Marker, not name ("session:fleet" prefix-matches "fleet-notes"); clause 2 adopts pre-marker fleets with any labelled pane.
 OWNED_AWK='($2=="1" || ($3!="" && $4=="fleet" && NF==4)) && !seen[$1]++ {print $1}'
 owned_windows() { tmux list-panes -s -t "$1" -F '#{window_id}|#{@afox_fleet}|#{@role}|#{window_name}' 2>/dev/null | awk -F'|' "$OWNED_AWK" }
-# A name, an id ($43) or nothing (the current session) all map to one id; tmux prints nothing, exit 0, for an unknown one.
+# A name, an id ($43) or nothing (the current session) all map to one id; "=" refuses a prefix ("oth" for "other"), and tmux prints nothing, exit 0, for an unknown one.
 session_id() {
   local id
-  if [ -n "$1" ]; then id="$(tmux display-message -p -t "$1:" '#{session_id}' 2>/dev/null)" || true
+  if [ -n "$1" ]; then id="$(tmux display-message -p -t "=$1:" '#{session_id}' 2>/dev/null)" || true
   else id="$(tmux display-message -p '#{session_id}' 2>/dev/null)" || true; fi
   print -r -- "$id"
 }
@@ -118,6 +118,10 @@ typeset -A CFG
 typeset -a NAMES PROMPTS TOOLS CMDS TOOLFLAGS BINS MODELS STYLES STANDDOWNS HELD SIDS PANES
 # US (0x1f), not tab: tab is IFS whitespace, so zsh collapses runs of it and one
 # empty field (a provider with no tools_flag) shifts every field after it.
+ROLES_RC=0
+ROLES_OUT="$(node "$DIR/roles.mjs" "$ROLES_FILE")" || ROLES_RC=$?
+# Killed by a signal (an INT before the traps below exist): there is no error above to point at.
+(( ROLES_RC <= 128 )) || exit $ROLES_RC
 while IFS=$'\x1f' read -r kind key val tools cmd toolflag bin model style standdown; do
   case "$kind" in
     CFG)  CFG[$key]="$val" ;;
@@ -125,10 +129,9 @@ while IFS=$'\x1f' read -r kind key val tools cmd toolflag bin model style standd
           CMDS+=("$cmd"); TOOLFLAGS+=("$toolflag"); BINS+=("$bin")
           MODELS+=("$model"); STYLES+=("$style"); STANDDOWNS+=("$standdown") ;;
   esac
-done < <(node "$DIR/roles.mjs" "$ROLES_FILE")
+done <<< "$ROLES_OUT"
 
-# roles.mjs die()s on a bad provider or model, but it exits inside a process
-# substitution, so $? here is read's — check the payload instead.
+# roles.mjs die()s on a bad provider or model and has printed why.
 [ ${#NAMES} -gt 0 ] || { echo "roles.mjs produced no roles (see error above)" >&2; exit 1 }
 
 # New panes inherit the cwd of whatever invoked this script, so pin it: an
