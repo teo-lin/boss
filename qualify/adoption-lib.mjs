@@ -6,7 +6,7 @@ import { constants, homedir } from 'node:os'
 import { randomBytes } from 'node:crypto'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { log, sleep, waitFor } from './kandev-lib.mjs'
+import { Refusal, gitEnvProblem, log, sleep, waitFor } from './kandev-lib.mjs'
 import { wireEvents } from './kandev-bookshelf.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
@@ -69,9 +69,12 @@ Print one label per shelf. Not part of this test.
 const git = (repo, ...a) => spawnSync('git', ['-C', repo, ...a], { encoding: 'utf8', env: { ...process.env, GIT_AUTHOR_NAME: 'adoption', GIT_AUTHOR_EMAIL: 'adoption', GIT_COMMITTER_NAME: 'adoption', GIT_COMMITTER_EMAIL: 'adoption' } })
 
 // A refusal to touch a repository; the runners print its message as one line, without a stack.
-export class RepoRefusal extends Error {}
+export class RepoRefusal extends Refusal {}
 
 export function initDisposableRepo(dir) {
+  // Checked before any git command: with GIT_DIR set, "git commit" would write into that other repository.
+  const envProblem = gitEnvProblem()
+  if (envProblem) throw new RepoRefusal(envProblem)
   if (existsSync(join(dir, '.git'))) throw new RepoRefusal(`${dir} is already a git repository`)
   mkdirSync(dir, { recursive: true })
   writeFileSync(join(dir, 'README.md'), '# Bookshelf\n\nA disposable repository for an agent hand-off test. The tickets are in `TICKETS.md`.\n')
@@ -83,13 +86,6 @@ export function initDisposableRepo(dir) {
   // Inside .git, so agents never see it and the revision does not change.
   writeFileSync(join(dir, '.git', MARKER), 'created by qualify/adoption-lib.mjs\n')
   return dir
-}
-
-// Kandev and the agents inherit the environment, so these would point their git commands at another repository.
-const GIT_REDIRECTS = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE']
-export function gitEnvProblem(env = process.env) {
-  const set = GIT_REDIRECTS.filter((n) => env[n] !== undefined)
-  return set.length ? `${set.join(', ')} set in the environment; unset it before running agents` : null
 }
 
 export function disposableProblem(repo) {
@@ -286,4 +282,4 @@ export async function connectKandev(port) {
     close: () => ws.close(),
   }
 }
-export { log, sleep, waitFor }
+export { gitEnvProblem, log, sleep, waitFor }

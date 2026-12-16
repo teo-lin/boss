@@ -8,7 +8,8 @@
 // agent histories or Ollama.
 
 import { spawn, spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -29,6 +30,27 @@ export function parseArgs(name) {
   return { kandev, port: Number(opt('port', 38600)), keep: argv.includes('--keep'), out: opt('out', null), opt }
 }
 
+// A clear stop before or during startup; entry points print its message as one line and exit 2.
+export class Refusal extends Error {}
+
+// Kandev and the agents inherit the environment, so these would point their git commands at another repository.
+const GIT_REDIRECTS = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE']
+export function gitEnvProblem(env = process.env) {
+  const set = GIT_REDIRECTS.filter((n) => env[n] !== undefined)
+  return set.length ? `${set.join(', ')} set in the environment; unset it before running agents` : null
+}
+
+// For a main().catch(): one line for a Refusal, the full error otherwise.
+export const reportError = (name, e) => console.error(e instanceof Refusal ? `${name}: ${e.message}` : e)
+
+function portFree(port) {
+  return new Promise((resolve) => {
+    const s = createServer()
+    s.once('error', () => resolve(false))
+    s.listen(port, '127.0.0.1', () => s.close(() => resolve(true)))
+  })
+}
+
 export async function waitFor(what, fn, { timeout = 30000, every = 200 } = {}) {
   const end = Date.now() + timeout
   let last
@@ -45,7 +67,8 @@ export function readAgentLog(file) {
   return readFileSync(file, 'utf8').split('\n').filter(Boolean).map((line) => {
     const sp1 = line.indexOf(' '), sp2 = line.indexOf(' ', sp1 + 1)
     let msg = null
-    try { msg = JSON.parse(line.slice(sp2 + 1)) } catch {}
+    // A line cut before or inside its direction word has no JSON part at all.
+    if (sp1 > 0 && sp2 > sp1) try { msg = JSON.parse(line.slice(sp2 + 1)) } catch {}
     const stamp = line.slice(0, sp1)
     return { t: /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z$/.test(stamp) ? Date.parse(stamp) : NaN, dir: line.slice(sp1 + 1, sp2), msg, ...(msg ? {} : { raw: line.slice(sp2 + 1, sp2 + 201) }) }
   })
@@ -65,6 +88,10 @@ function findOnPath(name) {
 
 // Pass the home of an earlier instance to restart Kandev on the same data.
 export async function startKandev({ kandev, port, home: reuse = null, extraPath = [], env: extraEnv = {}, isolateHome = false }) {
+  const envProblem = gitEnvProblem()
+  if (envProblem) throw new Refusal(envProblem)
+  // Another server on the port would answer the startup checks in Kandev's place.
+  if (!(await portFree(port))) throw new Refusal(`port ${port} on 127.0.0.1 is already in use; pass a free --port`)
   // Kandev splits agent commands on spaces and refuses a home under a symlink (macOS /var).
   const home = reuse || mkdtempSync(join(realpathSync(tmpdir()), 'kq-')).replaceAll('\\', '/')
   if (/\s/.test(home + AGENT)) throw new Error(`paths must not contain spaces: ${home} ${AGENT}`)
@@ -82,17 +109,32 @@ export async function startKandev({ kandev, port, home: reuse = null, extraPath 
   Object.assign(env, { KANDEV_HOME_DIR: home, OLLAMA_HOST: '127.0.0.1:9', GOOSE_PATH_ROOT: `${home}/goose` }, extraEnv)
 
   const logFile = `${home}/kandev.log`
+  writeFileSync(logFile, `${new Date().toISOString()} start: ${kandev} --port ${port} --headless\n`, { flag: 'a' })
   const proc = spawn(kandev, ['--port', String(port), '--headless'], { env, stdio: ['ignore', 'pipe', 'pipe'], detached: !WIN })
   let tailBuf = ''
   let stopping = false
-  const sink = (d) => { tailBuf = (tailBuf + d).slice(-4000); writeFileSync(logFile, d, { flag: 'a' }) }
+  // The home may already be gone when the last output of a failed start arrives.
+  const sink = (d) => { tailBuf = (tailBuf + d).slice(-4000); try { writeFileSync(logFile, d, { flag: 'a' }) } catch {} }
   proc.stdout.on('data', sink)
   proc.stderr.on('data', sink)
   // An exit during startup rejects, so the caller's cleanup runs; a later exit still ends the process.
   let started = false, startFailure = null, failStart
   const exited = new Promise((_, reject) => { failStart = reject })
   exited.catch(() => {})
-  const earlyExit = (why) => { startFailure = new Error(`kandev ${why}; log: ${logFile}\n${tailBuf.trim().split('\n').slice(-5).join('\n')}`); failStart(startFailure) }
+  const earlyExit = (why) => { if (!startFailure) { startFailure = new Refusal(`kandev ${why}`); failStart(startFailure) } }
+  // A throwaway home is removed; its log is kept beside it as <home>.log.
+  let failed = null
+  const failedStart = () => {
+    if (failed) return failed
+    stop()
+    let logPath = logFile
+    if (!reuse) {
+      logPath = `${home}.log`
+      try { renameSync(logFile, logPath) } catch { logPath = 'none written' }
+      rmSync(home, { recursive: true, force: true })
+    }
+    return (failed = new Refusal(`${startFailure.message}; log: ${logPath}`))
+  }
   proc.on('error', (e) => { if (!stopping) earlyExit(`did not start (${e.message})`) })
   proc.on('exit', (code) => {
     if (stopping) return
@@ -121,7 +163,10 @@ export async function startKandev({ kandev, port, home: reuse = null, extraPath 
     return text ? JSON.parse(text) : null
   }
 
-  await Promise.race([waitFor('kandev to start', async () => (await fetch(`${base}/api/v1/workspaces`)).ok, { timeout: 90000, every: 500 }), exited])
+  // The poll returns at once after a failure, so it does not keep the process alive or probe a later Kandev.
+  await Promise.race([waitFor('kandev to start', async () => startFailure || (await fetch(`${base}/api/v1/workspaces`)).ok, { timeout: 90000, every: 500 }), exited])
+    .catch((e) => { throw startFailure ? failedStart() : e })
+  if (startFailure) throw failedStart()
   // Settings writes, custom agent registration included, need the token the web page carries.
   interlock = (await (await fetch(`${base}/`)).text()).match(/"interimSettingsInterlockToken":"([^"]+)"/)?.[1]
   if (!interlock) throw new Error('no settings interlock token in the web page; Kandev changed how custom agents are registered')
@@ -156,9 +201,9 @@ export async function startKandev({ kandev, port, home: reuse = null, extraPath 
   const workflow = (workflows.workflows || workflows)[0].id
   const steps = await call('workflow.step.list', { workflow_id: workflow })
   const step = [...(steps.steps || steps)].sort((a, b) => a.position - b.position)[0].id
-  // With a busy port, another server can answer the startup checks before this one exits.
+  // A Kandev that dies during the checks above must not be reported as started.
   await sleep(300)
-  if (startFailure) { ws.close(); throw startFailure }
+  if (startFailure) { ws.close(); throw failedStart() }
   started = true
 
   return {

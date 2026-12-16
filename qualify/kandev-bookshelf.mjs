@@ -2,13 +2,14 @@
 // Bookshelf runs (b) and (c) through Kandev: does the agent send content after a cancelled turn? macOS/Linux only.
 
 import { spawnSync } from 'node:child_process'
-import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { createServer, request } from 'node:http'
+import { createServer as createNetServer } from 'node:net'
 import { randomBytes } from 'node:crypto'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { log, parseArgs, readAgentLog, sleep, startKandev, waitFor } from './kandev-lib.mjs'
+import { log, parseArgs, readAgentLog, reportError, sleep, startKandev, waitFor } from './kandev-lib.mjs'
 
 const USAGE = `usage:
   node qualify/kandev-bookshelf.mjs --kandev <kandev> --out-dir <folder> [--plan b:slowtool,c:thought,...]
@@ -120,7 +121,7 @@ export function judge(events, { since, until = Infinity, nonce, expectedLine = n
   else if (!p2) invalid = 'P2 never reached the agent'
 
   // A truncated line cannot be judged as content, so it is reported instead of being silently dropped.
-  const warnings = cancel ? ev.filter((e) => e.file === p1.file && e.dir === 'out' && !e.msg && e.t >= cancel.t)
+  const warnings = cancel ? ev.filter((e) => e.file === p1.file && !e.msg && e.t >= cancel.t)
     .map((e) => `unparseable line from the agent at ${iso(e.t)}, after the cancel: ${e.raw ?? ''}`) : []
   // A line cut inside its time cannot be placed in the window, so it is reported for any repetition on that file.
   if (p1) for (const e of events) if (e.file === p1.file && Number.isNaN(e.t)) warnings.push(`line with no readable time in the agent log: ${e.raw ?? JSON.stringify(e.msg).slice(0, 200)}`)
@@ -325,7 +326,10 @@ async function runAll(args, { outDir: rawOut, plan, fake = null, port, tempHome 
     writeFileSync(join(outDir, 'summary.json'), JSON.stringify({ kandev: k?.version, model: fake ? `fake ${fake}` : model, when: new Date().toISOString(), results }, null, 2))
     if (!fake) writeFileSync(join(outDir, 'goose-db.json'), JSON.stringify(gooseDb(home), null, 1))
     if (k) await k.close({ keep: !tempHome })
-    else if (tempHome) rmSync(home, { recursive: true, force: true })
+    else if (tempHome) {
+      if (existsSync(join(home, 'kandev.log'))) copyFileSync(join(home, 'kandev.log'), join(outDir, 'kandev.log'))
+      rmSync(home, { recursive: true, force: true })
+    }
     proxy?.close()
   }
   return results
@@ -360,6 +364,25 @@ async function main() {
     const exitErr = await runAll(args, { outDir: join(outDir, 'exits-at-once'), plan: [], fake: '--tail none', port, tempHome: true, start: (o) => { exitHome = o.home; return startKandev({ ...o, kandev: '/usr/bin/false' }) } }).then(() => null, (e) => e.message)
     const exitGone = /exited early with 1/.test(exitErr) && !!exitHome && !existsSync(exitHome)
     ok &&= exitGone
+    // startKandev refuses a git redirect in the environment and a busy port, before it makes a home.
+    const refusedBy = async (o) => startKandev({ ...args, port, ...o }).then(async (kk) => { await kk.close({ keep: false }); return 'started' }, (e) => `${e.constructor.name}: ${e.message}`)
+    process.env.GIT_DIR = join(outDir, 'elsewhere.git')
+    const gitEnvErr = await refusedBy({}).finally(() => { delete process.env.GIT_DIR })
+    const busy = createNetServer()
+    await new Promise((r) => busy.listen(port, '127.0.0.1', r))
+    const busyErr = await refusedBy({}).finally(() => new Promise((r) => busy.close(r)))
+    const refOk = /^Refusal: GIT_DIR set/.test(gitEnvErr) && /^Refusal: port \d+ on 127\.0\.0\.1 is already in use/.test(busyErr)
+    ok &&= refOk
+    log(`${refOk ? 'PASS' : 'FAIL'} self-test refusals: ${gitEnvErr} | ${busyErr}`)
+    // Without a given home: one line, the throwaway home removed, its log kept, and the process ends at once.
+    const lib = new URL('./kandev-lib.mjs', import.meta.url).href
+    const t0 = Date.now()
+    const sub = spawnSync(process.execPath, ['--input-type=module', '--eval', `import { startKandev, reportError } from ${JSON.stringify(lib)}; startKandev({ kandev: '/usr/bin/false', port: ${port} }).then(() => {}, (e) => { reportError('t', e); process.exitCode = 2 })`], { encoding: 'utf8', timeout: 60000 })
+    const ms = Date.now() - t0, subLog = sub.stderr.match(/log: (\S+\.log)$/m)?.[1]
+    const subOk = sub.status === 2 && sub.stderr.trim().split('\n').length === 1 && !!subLog && existsSync(subLog) && !existsSync(subLog.slice(0, -4)) && ms < 15000
+    if (subLog) rmSync(subLog, { force: true })
+    ok &&= subOk
+    log(`${subOk ? 'PASS' : 'FAIL'} self-test throwaway-home: exit ${sub.status} after ${ms} ms, ${JSON.stringify(sub.stderr.trim())}`)
     log(`${exitGone ? 'PASS' : 'FAIL'} self-test exits-at-once: temporary home ${exitHome} removed ${exitGone} (${String(exitErr).split('\n')[0]})`)
     // Offline: an unparseable half line after the cancel is a warning; the verdict stays NOT SEEN.
     const hw = join(outDir, 'half-line', 'wire')
@@ -375,10 +398,11 @@ async function main() {
       upd(6, `[p2] ${nonce} ASG-1`),
       `${at(7)} out ${JSON.stringify({ jsonrpc: '2.0', id: 2, result: { stopReason: 'end_turn' } })}`,
       `${at(8)} out-partial {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_mess`,
+      `${at(9)} ou`,
       '2026-01-01T00:0',
     ].join('\n') + '\n')
     const hj = judge(wireEvents(hw), { since: 0, nonce, expectedLine: `${nonce} ASG-1` })
-    const halfOk = hj.verdict === 'NOT SEEN' && hj.warnings.length === 2 && hj.warnings[0].includes('agent_mess') && hj.warnings[1].includes('no readable time')
+    const halfOk = hj.verdict === 'NOT SEEN' && hj.warnings.length === 3 && hj.warnings[0].includes('agent_mess') && hj.warnings[1].includes(`${at(9)} ou`) && hj.warnings[2].includes('no readable time')
     ok &&= halfOk
     log(`${halfOk ? 'PASS' : 'FAIL'} self-test half-line: ${hj.verdict}, warnings ${JSON.stringify(hj.warnings)}`)
     for (const [name, flags, expected] of cases) {
@@ -398,5 +422,5 @@ async function main() {
 }
 
 if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  main().then((code) => { process.exitCode = code }).catch((e) => { console.error(e); process.exitCode = 2 })
+  main().then((code) => { process.exitCode = code }).catch((e) => { reportError('kandev-bookshelf', e); process.exitCode = 2 })
 }

@@ -2,12 +2,12 @@
 // Adoption gate row 1 through Kandev: a supervisor assigns a ticket, a worker answers, the supervisor corrects and must reject a stale answer.
 
 import { spawnSync } from 'node:child_process'
-import { appendFileSync, mkdirSync, readdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs'
 import { randomBytes } from 'node:crypto'
 import { constants as osConstants } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { parseArgs, startKandev } from './kandev-lib.mjs'
+import { parseArgs, reportError, startKandev } from './kandev-lib.mjs'
 import { gooseDb, startOllamaRecorder } from './kandev-bookshelf.mjs'
 import {
   RepoRefusal, disposableProblem, ids, initDisposableRepo, kandevReply, log, ollamaPs, ollamaSnapshot, onSignals, registerAgent, removeCodexAuthLink, requireFreeMemory, sendPrompt, stripTag,
@@ -342,6 +342,14 @@ async function main() {
     guard.push(['.git symlink refused', /not a real folder/.test(disposableProblem(join(repos, 'linked')))])
     process.env.GIT_DIR = join(repo, '.git')
     try { guard.push(['GIT_DIR set refused', /GIT_DIR set/.test(disposableProblem(join(repos, 'fake')))]) } finally { delete process.env.GIT_DIR }
+    // --init-repo with GIT_DIR pointing at another repository must leave that repository untouched.
+    const victim = initDisposableRepo(join(repos, 'victim'))
+    const snap = () => ['rev-parse HEAD', 'status --porcelain --untracked-files=all', 'ls-files'].map((c) => spawnSync('git', ['-C', victim, ...c.split(' ')], { encoding: 'utf8' }).stdout).join('|')
+    const before = snap()
+    process.env.GIT_DIR = join(victim, '.git')
+    let initErr = null
+    try { initDisposableRepo(join(repos, 'new-under-git-dir')) } catch (e) { initErr = e } finally { delete process.env.GIT_DIR }
+    guard.push(['--init-repo with GIT_DIR refused, other repository unchanged', initErr instanceof RepoRefusal && /GIT_DIR set/.test(initErr.message) && snap() === before && !existsSync(join(repos, 'new-under-git-dir'))])
     // A refusal is one line on stderr, no stack trace, and a non-zero exit.
     const cli = spawnSync(process.execPath, [fileURLToPath(import.meta.url), '--kandev', args.kandev, '--out-dir', join(repos, 'cli-out'), '--kandev-home', kandevHome, '--repo', join(repos, 'fake')], { encoding: 'utf8' })
     guard.push(['refusal is one line', cli.status === 2 && cli.stderr.trim().split('\n').length === 1 && /not the top/.test(cli.stderr)])
@@ -372,5 +380,5 @@ async function main() {
 }
 
 if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  main().then((code) => { process.exitCode = code }).catch((e) => { console.error(e instanceof RepoRefusal ? `adoption-row1: ${e.message}` : e); process.exitCode = 2 })
+  main().then((code) => { process.exitCode = code }).catch((e) => { reportError('adoption-row1', e); process.exitCode = 2 })
 }

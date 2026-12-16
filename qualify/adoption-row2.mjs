@@ -6,7 +6,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, writ
 import { randomBytes } from 'node:crypto'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { isAlive, parseArgs, startKandev } from './kandev-lib.mjs'
+import { isAlive, parseArgs, reportError, startKandev } from './kandev-lib.mjs'
 import { gooseDb, startOllamaRecorder, wireEvents } from './kandev-bookshelf.mjs'
 import {
   LIVE, RepoRefusal, connectKandev, gitEnvProblem, ids, kandevReply, killTestChildren, log, ollamaPs, ollamaSnapshot, onSignals, psCommand, registerAgent, removeCodexAuthLink, requireFreeMemory, sendPrompt, sleep,
@@ -275,5 +275,5 @@ async function main() {
 }
 
 if (process.argv[1] && realpathSync(process.argv[1]) === HERE) {
-  main().then((code) => { process.exitCode = code }).catch((e) => { console.error(e instanceof RepoRefusal ? `adoption-row2: ${e.message}` : e); process.exitCode = 2 })
+  main().then((code) => { process.exitCode = code }).catch((e) => { reportError('adoption-row2', e); process.exitCode = 2 })
 }
