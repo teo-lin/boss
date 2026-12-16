@@ -9,7 +9,7 @@ import { createServer as createNetServer } from 'node:net'
 import { randomBytes } from 'node:crypto'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { log, parseArgs, readAgentLog, reportError, sleep, startKandev, waitFor } from './kandev-lib.mjs'
+import { isAlive, log, parseArgs, readAgentLog, reportError, sleep, startKandev, waitFor } from './kandev-lib.mjs'
 
 const USAGE = `usage:
   node qualify/kandev-bookshelf.mjs --kandev <kandev> --out-dir <folder> [--plan b:slowtool,c:thought,...]
@@ -303,7 +303,11 @@ async function runAll(args, { outDir: rawOut, plan, fake = null, port, tempHome 
     chmodSync(join(shimDir, 'goose'), 0o755)
 
     proxy = fake ? null : await startOllamaRecorder(outDir, { upHost, upPort, proxyPort })
-    k = await start({ ...args, port, home, isolateHome: true, extraPath: [shimDir], env: { ...gooseEnv, KANDEV_SERVER_HOST: '127.0.0.1' } })
+    k = await start({ ...args, port, home, isolateHome: true, extraPath: [shimDir], env: { ...gooseEnv, KANDEV_SERVER_HOST: '127.0.0.1' } }).catch((e) => {
+      // The temporary home is removed below; its log is copied into the out-dir.
+      if (tempHome) e.message = e.message.replaceAll(join(home, 'kandev.log'), join(outDir, 'kandev.log'))
+      throw e
+    })
     log(`kandev ${k.version}, home ${home}`)
     // Discovery finishes after startup; a slow "goose acp --help" shows up late or not at all.
     const g = await waitFor('Kandev to list goose-acp', async () => {
@@ -362,7 +366,8 @@ async function main() {
     // A Kandev that exits at once: startKandev must reject, not end the process, so the home is removed.
     let exitHome = null
     const exitErr = await runAll(args, { outDir: join(outDir, 'exits-at-once'), plan: [], fake: '--tail none', port, tempHome: true, start: (o) => { exitHome = o.home; return startKandev({ ...o, kandev: '/usr/bin/false' }) } }).then(() => null, (e) => e.message)
-    const exitGone = /exited early with 1/.test(exitErr) && !!exitHome && !existsSync(exitHome)
+    const exitLog = join(realpathSync(join(outDir, 'exits-at-once')), 'kandev.log')
+    const exitGone = /exited early with 1/.test(exitErr) && !!exitHome && !existsSync(exitHome) && String(exitErr).includes(`log: ${exitLog}`) && existsSync(exitLog)
     ok &&= exitGone
     // startKandev refuses a git redirect in the environment and a busy port, before it makes a home.
     const refusedBy = async (o) => startKandev({ ...args, port, ...o }).then(async (kk) => { await kk.close({ keep: false }); return 'started' }, (e) => `${e.constructor.name}: ${e.message}`)
@@ -371,9 +376,24 @@ async function main() {
     const busy = createNetServer()
     await new Promise((r) => busy.listen(port, '127.0.0.1', r))
     const busyErr = await refusedBy({}).finally(() => new Promise((r) => busy.close(r)))
-    const refOk = /^Refusal: GIT_DIR set/.test(gitEnvErr) && /^Refusal: port \d+ on 127\.0\.0\.1 is already in use/.test(busyErr)
+    const busyAll = createNetServer()
+    await new Promise((r) => busyAll.listen(port, '0.0.0.0', r))
+    const busyAllErr = await refusedBy({}).finally(() => new Promise((r) => busyAll.close(r)))
+    const busyRe = /^Refusal: port \d+ on 127\.0\.0\.1 is already in use/
+    const refOk = /^Refusal: GIT_DIR set/.test(gitEnvErr) && busyRe.test(busyErr) && busyRe.test(busyAllErr)
     ok &&= refOk
-    log(`${refOk ? 'PASS' : 'FAIL'} self-test refusals: ${gitEnvErr} | ${busyErr}`)
+    log(`${refOk ? 'PASS' : 'FAIL'} self-test refusals: ${gitEnvErr} | ${busyErr} | 0.0.0.0: ${busyAllErr}`)
+    // A Kandev that crashes during startup: the error carries the last lines of its output.
+    const fakes = join(realpathSync(outDir), 'fake-kandev')
+    mkdirSync(fakes, { recursive: true })
+    writeFileSync(join(fakes, 'crash'), `#!/bin/sh\necho 'starting up'\necho 'fatal: database is locked' >&2\nexit 3\n`)
+    chmodSync(join(fakes, 'crash'), 0o755)
+    const crashErr = await refusedBy({ kandev: join(fakes, 'crash') })
+    const crashOk = /^Refusal: kandev exited early with 3; log: \S+; last log lines: .*fatal: database is locked/.test(crashErr) && !crashErr.includes('\n')
+    const crashLog = crashErr.match(/log: (\S+\.log);/)?.[1]
+    if (crashLog?.includes('/kq-')) rmSync(crashLog, { force: true })
+    ok &&= crashOk
+    log(`${crashOk ? 'PASS' : 'FAIL'} self-test crash-tail: ${crashErr}`)
     // Without a given home: one line, the throwaway home removed, its log kept, and the process ends at once.
     const lib = new URL('./kandev-lib.mjs', import.meta.url).href
     const t0 = Date.now()
@@ -383,6 +403,20 @@ async function main() {
     if (subLog) rmSync(subLog, { force: true })
     ok &&= subOk
     log(`${subOk ? 'PASS' : 'FAIL'} self-test throwaway-home: exit ${sub.status} after ${ms} ms, ${JSON.stringify(sub.stderr.trim())}`)
+    // A Kandev that listens but never answers: a bounded wait, then the process is stopped and the home removed.
+    const pidFile = join(fakes, 'silent.pid')
+    writeFileSync(join(fakes, 'silent'), `#!/bin/sh\necho $$ > '${pidFile}'\nexec '${process.execPath}' -e "require('net').createServer(() => {}).listen(+process.argv[1], '127.0.0.1')" "$2"\n`)
+    chmodSync(join(fakes, 'silent'), 0o755)
+    const t1 = Date.now()
+    const silent = spawnSync(process.execPath, ['--input-type=module', '--eval', `import { startKandev, reportError } from ${JSON.stringify(lib)}; startKandev({ kandev: ${JSON.stringify(join(fakes, 'silent'))}, port: ${port}, startTimeout: 4000 }).then(() => {}, (e) => { reportError('t', e); process.exitCode = 2 })`], { encoding: 'utf8', timeout: 40000 })
+    const silentMs = Date.now() - t1, silentLog = silent.stderr.match(/log: (\S+\.log)$/m)?.[1]
+    const silentPid = existsSync(pidFile) ? Number(readFileSync(pidFile, 'utf8')) : 0
+    const silentStopped = await waitFor('the silent fake to stop', () => !isAlive(silentPid), { timeout: 5000 }).catch(() => false)
+    if (!silentStopped) process.kill(silentPid, 'SIGKILL')
+    const silentOk = silent.status === 2 && /did not answer on port \d+ within 4 s/.test(silent.stderr) && silent.stderr.trim().split('\n').length === 1 && silentMs < 20000 && silentStopped && !!silentLog && existsSync(silentLog) && !existsSync(silentLog.slice(0, -4))
+    if (silentLog) rmSync(silentLog, { force: true })
+    ok &&= silentOk
+    log(`${silentOk ? 'PASS' : 'FAIL'} self-test silent-listener: exit ${silent.status} after ${silentMs} ms, stopped ${silentStopped}, ${JSON.stringify(silent.stderr.trim())}`)
     log(`${exitGone ? 'PASS' : 'FAIL'} self-test exits-at-once: temporary home ${exitHome} removed ${exitGone} (${String(exitErr).split('\n')[0]})`)
     // Offline: an unparseable half line after the cancel is a warning; the verdict stays NOT SEEN.
     const hw = join(outDir, 'half-line', 'wire')

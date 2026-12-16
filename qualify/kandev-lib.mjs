@@ -43,13 +43,15 @@ export function gitEnvProblem(env = process.env) {
 // For a main().catch(): one line for a Refusal, the full error otherwise.
 export const reportError = (name, e) => console.error(e instanceof Refusal ? `${name}: ${e.message}` : e)
 
-function portFree(port) {
+function portFreeOn(port, host) {
   return new Promise((resolve) => {
     const s = createServer()
     s.once('error', () => resolve(false))
-    s.listen(port, '127.0.0.1', () => s.close(() => resolve(true)))
+    s.listen(port, host, () => s.close(() => resolve(true)))
   })
 }
+// A listener on 0.0.0.0 does not block a bind on 127.0.0.1, yet it can take the connections.
+const portFree = async (port) => (await portFreeOn(port, '127.0.0.1')) && portFreeOn(port, '0.0.0.0')
 
 export async function waitFor(what, fn, { timeout = 30000, every = 200 } = {}) {
   const end = Date.now() + timeout
@@ -87,7 +89,7 @@ function findOnPath(name) {
 }
 
 // Pass the home of an earlier instance to restart Kandev on the same data.
-export async function startKandev({ kandev, port, home: reuse = null, extraPath = [], env: extraEnv = {}, isolateHome = false }) {
+export async function startKandev({ kandev, port, home: reuse = null, extraPath = [], env: extraEnv = {}, isolateHome = false, startTimeout = 90000 }) {
   const envProblem = gitEnvProblem()
   if (envProblem) throw new Refusal(envProblem)
   // Another server on the port would answer the startup checks in Kandev's place.
@@ -124,16 +126,19 @@ export async function startKandev({ kandev, port, home: reuse = null, extraPath 
   const earlyExit = (why) => { if (!startFailure) { startFailure = new Refusal(`kandev ${why}`); failStart(startFailure) } }
   // A throwaway home is removed; its log is kept beside it as <home>.log.
   let failed = null
-  const failedStart = () => {
-    if (failed) return failed
+  const failedStart = () => (failed ||= cleanUpFailedStart())
+  const cleanUpFailedStart = async () => {
     stop()
+    // Output can still arrive after 'exit'; wait briefly for the pipes so the log and tail are complete.
+    if (proc.stdout.readable || proc.stderr.readable) await Promise.race([new Promise((r) => proc.once('close', r)), sleep(500)])
     let logPath = logFile
     if (!reuse) {
       logPath = `${home}.log`
       try { renameSync(logFile, logPath) } catch { logPath = 'none written' }
       rmSync(home, { recursive: true, force: true })
     }
-    return (failed = new Refusal(`${startFailure.message}; log: ${logPath}`))
+    const tail = tailBuf.split('\n').map((l) => l.trim()).filter(Boolean).slice(-5).map((l) => l.slice(0, 200))
+    return new Refusal(`${startFailure.message}; log: ${logPath}${tail.length ? `; last log lines: ${tail.join(' | ')}` : ''}`)
   }
   proc.on('error', (e) => { if (!stopping) earlyExit(`did not start (${e.message})`) })
   proc.on('exit', (code) => {
@@ -164,9 +169,12 @@ export async function startKandev({ kandev, port, home: reuse = null, extraPath 
   }
 
   // The poll returns at once after a failure, so it does not keep the process alive or probe a later Kandev.
-  await Promise.race([waitFor('kandev to start', async () => startFailure || (await fetch(`${base}/api/v1/workspaces`)).ok, { timeout: 90000, every: 500 }), exited])
-    .catch((e) => { throw startFailure ? failedStart() : e })
-  if (startFailure) throw failedStart()
+  await Promise.race([waitFor('kandev to start', async () => startFailure || (await fetch(`${base}/api/v1/workspaces`, { signal: AbortSignal.timeout(3000) })).ok, { timeout: startTimeout, every: 500 }), exited])
+    .catch(async (e) => {
+      startFailure ||= new Refusal(`kandev did not answer on port ${port} within ${startTimeout / 1000} s (${e.message})`)
+      throw await failedStart()
+    })
+  if (startFailure) throw await failedStart()
   // Settings writes, custom agent registration included, need the token the web page carries.
   interlock = (await (await fetch(`${base}/`)).text()).match(/"interimSettingsInterlockToken":"([^"]+)"/)?.[1]
   if (!interlock) throw new Error('no settings interlock token in the web page; Kandev changed how custom agents are registered')
@@ -203,7 +211,7 @@ export async function startKandev({ kandev, port, home: reuse = null, extraPath 
   const step = [...(steps.steps || steps)].sort((a, b) => a.position - b.position)[0].id
   // A Kandev that dies during the checks above must not be reported as started.
   await sleep(300)
-  if (startFailure) { ws.close(); throw failedStart() }
+  if (startFailure) { ws.close(); throw await failedStart() }
   started = true
 
   return {
