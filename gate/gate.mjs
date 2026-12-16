@@ -18,8 +18,10 @@
 // the ticket.
 
 export const POLICY = Object.freeze({
-  version: 1,
+  version: 2,
   escalateAtCycle: 4,
+  retryLimit: 2, // reassignments of one assignment; the next one parks the ticket as blocked
+  rejectLimit: 3, // rejected replies after which the coordinator treats a worker as lost
   severities: ['Critical', 'Important', 'Minor', 'Nitpick'],
   dispositions: ['fixed', 'follow-up', 'rejected'],
   verdicts: ['pass', 'fail', 'blocked'],
@@ -145,6 +147,11 @@ const HANDLERS = {
     if (!text(e.newAssignmentId) || !text(e.nonce)) return reject(s, e, 'newAssignmentId and nonce are required')
     if (s.assignments[e.newAssignmentId]) return reject(s, e, `assignment id ${e.newAssignmentId} is already used`)
     old.status = 'superseded'
+    if (old.generation > s.policy.retryLimit) {
+      s.blocked = { reason: `retry limit: ${old.stage} lost ${old.generation} owners`, resume: s.phase }
+      enter(s, 'blocked')
+      return { ok: true, blocked: true }
+    }
     const a = { ...old, id: e.newAssignmentId, requestId: `${old.requestId}#${old.generation + 1}`, nonce: e.nonce, generation: old.generation + 1, status: 'open', supersedes: old.id }
     s.assignments[a.id] = a
     return { ok: true, assignment: a }

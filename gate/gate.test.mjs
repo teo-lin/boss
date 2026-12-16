@@ -209,6 +209,22 @@ test('after a reassignment, the old owner\'s late result cannot advance the tick
   assert.equal(d.reply(fresh, 'r1', verdict('pass')).ok, true)
 })
 
+test('retry limit: a stage that loses one owner too many parks the ticket as blocked', () => {
+  const d = driver()
+  d.handoff('r1')
+  let a = d.assign('TESTER')
+  for (let g = 2; g <= 3; g++) a = d.ok({ type: 'reassign', assignmentId: a.id, newAssignmentId: `asg-g${g}`, nonce: `nonce-g${g}` }).assignment
+  assert.equal(a.generation, 3)
+  const r = d.ok({ type: 'reassign', assignmentId: a.id, newAssignmentId: 'asg-g4', nonce: 'nonce-g4' })
+  assert.equal(r.blocked, true)
+  assert.equal(d.s.phase, 'blocked')
+  assert.match(needs(d.s).blocked, /retry limit: test lost 3 owners/)
+  assert.equal(d.reply(a, 'r1', verdict('pass')).ok, false) // the last owner's late result is void too
+  d.ok({ type: 'unblock' })
+  assert.equal(d.test('pass').ok, true)
+  assert.equal(d.s.phase, 'review')
+})
+
 // --- M0 fixtures ----------------------------------------------------------------
 
 test('fixture: stale evidence is rejected (Orka-style)', () => {
