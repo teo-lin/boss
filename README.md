@@ -98,7 +98,9 @@ cp .env.example .env    # optional: CLAUDE_CONFIG_DIR. Quote the values.
 exec $SHELL             # or just open a new pane
 ```
 
-zsh, bash and fish only. PowerShell is out of scope — tmux has no native Windows build; under WSL this works unchanged.
+Requires tmux, node and zsh with the `zsh/system` module (`fleet.sh` is a zsh script and uses `zsystem flock`), on every platform, whatever your login shell is. `setup.sh` checks all three.
+
+The `fleet` function is added for zsh, bash and fish only. PowerShell is out of scope — tmux has no native Windows build; under WSL this works unchanged.
 
 Aliases and functions from `.zshrc` **do** work in tmux panes: `default-command` is empty, so tmux starts `/bin/zsh` as a login shell. They are missing only when a command string is passed to `new-window`/`split-window`, which tmux runs via `sh -c`.
 

@@ -71,7 +71,8 @@ copilot:
   bin: opencode
   models: [github-copilot/claude-opus-4.6, github-copilot/claude-sonnet-4.6, sol, terra, github-copilot/gpt-5.6-sol, github-copilot/gpt-5.6-terra, github-copilot/gemini-3.1-pro-preview, github-copilot/gemini-3.5-flash]
   prompt_style: user
-  cmd: OPENCODE_MODEL=$(case {model} in sol) echo github-copilot/gpt-5.6-sol;; terra) echo github-copilot/gpt-5.6-terra;; *) echo {model};; esac) opencode -m $OPENCODE_MODEL --prompt {prompt}
+  # "(sol)", not "sol)": macOS /bin/sh (bash 3.2) cannot parse a bare "sol)" inside $(…), and held panes run under it.
+  cmd: opencode -m "$(case {model} in (sol) echo github-copilot/gpt-5.6-sol;; (terra) echo github-copilot/gpt-5.6-terra;; (*) echo {model};; esac)" --prompt {prompt}
 
 # Local-first goose; current config is ollama. Add local models as you serve them.
 # `--system` is a real system-prompt channel, not just a flag that parses: a codename

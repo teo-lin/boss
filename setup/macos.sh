@@ -39,6 +39,16 @@ for tool in tmux node; do
     MISSING="$MISSING $tool"
   fi
 done
+# fleet.sh is a zsh script and refuses to launch without zsh/system's flock.
+if ! command -v zsh >/dev/null 2>&1; then
+  warn "zsh is missing    ->  $INSTALL zsh   (fleet.sh is a zsh script)"
+  MISSING="$MISSING zsh"
+elif ! zsh -fc 'zmodload zsh/system && zsystem supports flock' >/dev/null 2>&1; then
+  warn "zsh $(zsh --version 2>/dev/null | awk '{print $2}') has no zsh/system module with flock support    ->  install a full zsh with $INSTALL zsh"
+  MISSING="$MISSING zsh"
+else
+  say "zsh   $(zsh --version | awk '{print $2}')"
+fi
 
 step "Issue tracking"
 if command -v bd >/dev/null 2>&1; then

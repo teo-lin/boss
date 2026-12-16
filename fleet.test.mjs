@@ -4,7 +4,7 @@ import { test, beforeEach, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -35,7 +35,7 @@ provider: sysbot
 roles:
 ${roles.map((r, i) => `  - name: ${r}\n${i >= 3 ? '    provider: userbot\n' : ''}    prompt: |\n      ${r.toLowerCase()}\n`).join('')}`)
 // Records its arguments, then idles until the server is killed.
-for (const bot of ['sysbot', 'userbot']) {
+for (const bot of ['sysbot', 'userbot', 'opencode']) {
   writeFileSync(join(dir, 'bin', bot), `#!/bin/sh\nprintf '%s\\n' "$#" "$@" > "${dir}/out/${bot}-$$.args"\nexec sleep 600\n`)
   chmodSync(join(dir, 'bin', bot), 0o755)
 }
@@ -225,4 +225,101 @@ test("a held pane's first assignment reaches the provider without the stand-down
   assert.ok(five[1].endsWith(` ${STAND_DOWN}`), five[1])
   assert.equal(five[2], '')
   assert.ok(!readdirSync(join(dir, 'out')).includes('injected'), 'the assignment ran as a command')
+})
+
+test('held copilot panes, built from the shipped providers.yml, stay held and start opencode with the resolved model', { skip: !hasTmux }, async () => {
+  const cop = join(dir, 'copilot')
+  mkdirSync(cop, { recursive: true })
+  writeFileSync(join(cop, 'providers.yml'), readFileSync(join(dirname(FLEET), 'providers.yml')))
+  writeFileSync(join(cop, 'roles.yml'), `repo: .
+config_dir: /nonexistent
+provider: copilot.sol
+roles:
+  - name: SOL
+    prompt: |
+      sol
+  - name: OPUS
+    provider: copilot.github-copilot/claude-opus-4.6
+    prompt: |
+      opus
+`)
+  const r = spawnSync(FLEET, [sessionId(), dir], { env: { ...env, FLEET_ROLES: join(cop, 'roles.yml') }, encoding: 'utf8', cwd: dir })
+  assert.equal(r.status, 0, r.stderr)
+  const panes = () => tmux('list-panes', '-t', owned()[0].id, '-F', '#{@role} #{pane_id} #{@held}').stdout.trim().split('\n').map((l) => l.split(' '))
+  assert.deepEqual(panes().map(([role, , held]) => [role, held]), [['SOL', '1'], ['OPUS', '1']])
+  for (const [, id] of panes()) tmux('send-keys', '-t', id, 'Enter')
+  let got = []
+  for (let t = 0; t < 30 && got.length < 2; t++) {
+    await sleep(100)
+    got = readdirSync(join(dir, 'out')).filter((f) => f.startsWith('opencode-'))
+      .map((f) => readFileSync(join(dir, 'out', f), 'utf8').split('\n'))
+  }
+  const sol = got.find((a) => a[4]?.startsWith('ROLE: SOL.'))
+  const opus = got.find((a) => a[4]?.startsWith('ROLE: OPUS.'))
+  assert.ok(sol && opus, `opencode did not start in both panes: ${JSON.stringify(got)}`)
+  assert.deepEqual(sol.slice(0, 4), ['4', '-m', 'github-copilot/gpt-5.6-sol', '--prompt'])
+  assert.deepEqual(opus.slice(0, 4), ['4', '-m', 'github-copilot/claude-opus-4.6', '--prompt'])
+})
+
+test('a partial session name is refused by launch, --cost and --release; a full name and an id still work', { skip: !hasTmux }, () => {
+  tmux('new-session', '-d', '-s', 'other', 'sleep 600')
+  tmux('new-session', '-d', '-s', '36', 'sleep 600')
+  for (const args of [['oth', dir], ['3', dir], ['--cost', 'oth'], ['--release', 'oth'], ['--release', '3']]) {
+    const r = fleet(...args)
+    assert.equal(r.status, 1, `${args}: ${r.stdout}`)
+    assert.match(r.stderr, new RegExp(`no tmux session '${args.at(args[0].startsWith('--') ? 1 : 0)}'`), String(args))
+  }
+  assert.equal(tmux('list-windows', '-a', '-F', '#{@afox_fleet}').stdout.trim().split('\n').filter((o) => o === '1').length, 0)
+  const id = tmux('display-message', '-p', '-t', '=other:', '#{session_id}').stdout.trim()
+  for (const name of ['other', id]) assert.match(fleet('--release', name).stdout, new RegExp(`no held panes in the fleet of session \\${id}`))
+})
+
+test('an INT that only reaches roles.mjs exits 130 without blaming roles.mjs', { skip: !hasTmux }, async () => {
+  // A background job's zsh ignores INT, but node resets it to default, so only roles.mjs dies.
+  const slow = join(dir, 'slownode')
+  mkdirSync(slow, { recursive: true })
+  writeFileSync(join(slow, 'delay.cjs'), 'Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 3000)\n')
+  writeFileSync(join(slow, 'node'), `#!/bin/sh\ncase "$1" in *roles.mjs) exec '${process.execPath}' --require '${join(slow, 'delay.cjs')}' "$@" ;; esac\nexec '${process.execPath}' "$@"\n`)
+  chmodSync(join(slow, 'node'), 0o755)
+  const out = join(dir, 'out', 'int')
+  const sh = spawn('sh', ['-c', '( "$0" t "$1"; echo "exit $?" ) > "$2" 2>&1 &', FLEET, dir, out],
+    { env: { ...env, PATH: `${slow}:${env.PATH}` }, cwd: dir, detached: true, stdio: 'ignore' })
+  await sleep(700)
+  process.kill(-sh.pid, 'SIGINT')
+  await until(() => /exit \d+/.test(readFileSync(out, 'utf8')), 'fleet.sh to exit')
+  const text = readFileSync(out, 'utf8')
+  assert.match(text, /exit 130/)
+  assert.doesNotMatch(text, /produced no roles/)
+  assert.equal(owned().length, 0)
+})
+
+test('setup stops with a clear message when zsh, or its flock support, is missing, on macOS and Linux', { skip: !hasTmux }, () => {
+  const farm = join(dir, 'farm')
+  const stubs = join(dir, 'setupstubs')
+  for (const d of [farm, stubs, join(stubs, 'linux')]) mkdirSync(d, { recursive: true })
+  // Every tool from /bin and /usr/bin but zsh, so "zsh absent" holds wherever this runs.
+  const linked = new Set(readdirSync(farm))
+  const link = (target, name) => { if (!linked.has(name)) { symlinkSync(target, join(farm, name)); linked.add(name) } }
+  for (const d of ['/bin', '/usr/bin']) {
+    for (const f of readdirSync(d)) if (!f.startsWith('zsh')) link(join(d, f), f)
+  }
+  for (const t of ['tmux', 'node']) link(spawnSync('sh', ['-c', `command -v ${t}`], { encoding: 'utf8' }).stdout.trim(), t)
+  writeFileSync(join(stubs, 'zsh'), '#!/bin/sh\n[ "$1" = --version ] && { echo "zsh 5.0 (stub)"; exit 0; }\nexit 1\n')
+  writeFileSync(join(stubs, 'linux', 'uname'), '#!/bin/sh\necho Linux\n')
+  chmodSync(join(stubs, 'zsh'), 0o755)
+  chmodSync(join(stubs, 'linux', 'uname'), 0o755)
+  const realZsh = dirname(spawnSync('sh', ['-c', 'command -v zsh'], { encoding: 'utf8' }).stdout.trim())
+  const setup = (path) => spawnSync('/bin/sh', [join(dirname(FLEET), 'setup.sh'), '--minimal'],
+    { env: { HOME: join(dir, 'home'), SHELL: '/bin/sh', PATH: path }, encoding: 'utf8' })
+  for (const os of ['', `${join(stubs, 'linux')}:`]) {
+    const absent = setup(`${os}${farm}`)
+    assert.equal(absent.status, 1, os + absent.stdout + absent.stderr)
+    assert.match(absent.stderr, /zsh is missing/)
+    const noFlock = setup(`${os}${stubs}:${farm}`)
+    assert.equal(noFlock.status, 1, os + noFlock.stdout + noFlock.stderr)
+    assert.match(noFlock.stderr, /no zsh\/system module with flock support/)
+    const ok = setup(`${os}${farm}:${realZsh}`)
+    assert.equal(ok.status, 0, os + ok.stdout + ok.stderr)
+    assert.match(ok.stdout, /zsh {3}\d/)
+  }
 })

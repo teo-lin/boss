@@ -13,17 +13,18 @@ set -e
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
 
+# Through sh, not by path: the scripts under setup/ are not executable in git.
 case "$(uname -s)" in
   Darwin)
-    exec "$DIR/setup/macos.sh" "$@"
+    exec sh "$DIR/setup/macos.sh" "$@"
     ;;
   MINGW*|MSYS*|CYGWIN*)
-    exec "$DIR/setup/windows.sh" "$@"
+    exec sh "$DIR/setup/windows.sh" "$@"
     ;;
   Linux)
     # Same work as macOS — tmux, node, the rc function. Only the install hints
     # differ, and macos.sh picks those from the package manager it finds.
-    exec "$DIR/setup/macos.sh" "$@"
+    exec sh "$DIR/setup/macos.sh" "$@"
     ;;
   *)
     echo "unsupported platform: $(uname -s)" >&2
