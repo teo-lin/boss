@@ -1547,6 +1547,17 @@ Then write the section 4 policy fixtures against it.
 - Keep ORCHESTRATOR's project identity and ARCHITECT's design context across tickets. Allocate developer, tester and reviewer conversations per ticket, as their stages become ready.
 - Configure role guides per project.
 
+**The gate service, first slice (afox-99q, 16 December 2026).** The smallest wiring of `gate/gate.mjs` that adoption gate row 3 needs. It does not depend on Kandev or the tmux fleet, so it stands whatever the pilot decision is.
+
+- **Close.** `gate/service.mjs start` creates a Beads `human` gate that blocks the ticket. Beads itself then refuses `bd close` on the ticket while that gate is open (checked on bd 1.4.0). `gate/service.mjs close` resolves the Beads gate and closes the ticket only when the replayed state has a terminal decision and, for `done`, the decision's revision is the tip of the ticket branch. The close reason carries the decision, including ARCHITECT's outcome and reason.
+- **Merge.** `gate/service.mjs merge` resolves the branch to a commit, runs `mergeCheck` on that commit, and only then runs `git merge --no-ff` of that commit. It installs no git hooks.
+- **Log.** One file per ticket, `<git common dir>/afox-gate/<ticket>.jsonl`. It is outside every working tree, shared by all worktrees of the repository, and never committed. One JSON object per line: `start` (ticket, attempt, criteria, policy, Beads gate ID), `event` (a gate event with its result, rejected ones included), or `action` (a close or merge attempt and its result). Each line has a sequence number and the SHA-256 of the line before it, and a reader refuses a broken chain. A lock file serializes writers.
+- **Replay.** Read the lines, take the last `start`, and replay its events through `replay()`. Rejected events are replayed too, so the rebuilt state is the same, including its rejections.
+- **A revision advance after TESTER's pass.** Under the default snapshot isolation, a commit on the branch does not cancel the review of the candidate. The gate decides on the candidate, then close and merge fail because the branch tip is another commit. `reopen` starts the next attempt in the same log, and DEVELOPER, TESTER and REVIEWER must qualify the tip again. Under the one-checkout alternative, `edit` sends the gate's `edit` event instead.
+- **Dispatch.** One ACP worker process over stdio per assignment. The prompt carries the ticket, attempt, assignment ID, nonce and revision. The reply is matched by nonce and assignment ID only, and a JSON body follows that line. A worker that exits or times out without a reply leaves its assignment open, and the next dispatch reassigns it.
+- **Retry limit.** A new gate policy value, `retryLimit` (2): when one stage has lost three owners, the next reassignment parks the ticket as blocked instead (the retry cap in section 4). This is the one change to `gate.mjs`.
+- **Out of scope:** stopping an agent from running `bd close --force` or `bd gate resolve` itself, which needs harness permission rules; Kandev or fleet dispatch; the full assignment ledger; a second reviewer through dispatch; re-qualifying a ticket that Beads has already closed; creating the snapshot worktrees.
+
 **Exit evidence:**
 
 - A supervisor delegates a ticket across Goose and Codex without a human copying text, and each side takes a turn as supervisor.
