@@ -16,7 +16,15 @@ DIR="${0:A:h}"
 WIN=fleet
 HOLD_SH="$DIR/hold.sh"
 COST_MJS="$DIR/cost.mjs"
-manifest_for() { print -r -- "${TMPDIR:-/tmp}/afox-fleet-${1//[^A-Za-z0-9]/_}.json" }
+# The manifest, the monitor's pidfile and its log live in a directory only this
+# user owns. Under fixed names in a shared /tmp, another user could create them
+# first, or as symlinks, and steer what gets overwritten or which pid is killed.
+# chmod is best effort: MSYS2 mounts can refuse it, and are per-user anyway.
+STATE_DIR="${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/afox-$(id -u)"
+mkdir -p "$STATE_DIR"
+chmod 700 "$STATE_DIR" 2>/dev/null || true
+[[ -O $STATE_DIR && ! -L $STATE_DIR ]] || { echo "$STATE_DIR is not a directory you own; refusing to use it" >&2; exit 1 }
+manifest_for() { print -r -- "$STATE_DIR/fleet-${1//[^A-Za-z0-9]/_}.json" }
 
 if [ "$1" = "--cost" ]; then
   shift
@@ -241,7 +249,10 @@ PIDFILE="${MANIFEST%.json}.pid"
 # the monitor started. It only survived when a previous monitor happened to be
 # alive, which is why it looked intermittent.
 if [ -f "$PIDFILE" ]; then
-  kill "$(cat "$PIDFILE")" 2>/dev/null || true
+  OLD_PID="$(<"$PIDFILE")"
+  if [[ $OLD_PID == <-> ]]; then
+    kill "$OLD_PID" 2>/dev/null || true
+  fi
 fi
 nohup node "$COST_MJS" watch "$MANIFEST" >"${MANIFEST%.json}.log" 2>&1 &
 echo $! > "$PIDFILE"
