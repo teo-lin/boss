@@ -69,5 +69,6 @@
 export:
     auto: true
     git-add: false
-
 no-push: true
+sync:
+    remote: "git+https://github.com/teo-lin/boss.git"
