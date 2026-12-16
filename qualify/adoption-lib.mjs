@@ -21,7 +21,7 @@ export function memoryFreePercent() {
   return m ? Number(m[1]) : null
 }
 
-// Refuses to go on below the floor: a model load on a full 16 GB Mac froze it before.
+// A model load with too little free memory can freeze a 16 GB Mac.
 export function requireFreeMemory(floor, what) {
   const free = memoryFreePercent()
   log(`memory free ${free}% before ${what}`)
@@ -33,8 +33,77 @@ export async function ollamaPs(host) {
   try { return await (await fetch(`http://${host}/api/ps`)).json() } catch (e) { return { error: e.message } }
 }
 
+// Saved while the model is loaded, so its reported size, context and the free memory are evidence, not notes.
+export async function ollamaSnapshot(host) {
+  let version = null
+  try { version = (await (await fetch(`http://${host}/api/version`)).json()).version } catch {}
+  return { at: new Date().toISOString(), version, ps: await ollamaPs(host), memoryFreePercent: memoryFreePercent() }
+}
+
 export async function unloadModel(host, model) {
   try { await fetch(`http://${host}/api/generate`, { method: 'POST', body: JSON.stringify({ model, keep_alive: 0 }) }) } catch {}
+}
+
+// --- the disposable repository: Kandev runs agents inside it, so only one this file made is accepted ---
+const MARKER = 'adoption-disposable'
+const TICKETS = `# Tickets
+
+Disposable test repository. No remote.
+
+## T-1 Add a README (closed)
+
+Done in the first commit.
+
+## T-2 Shelf data file
+
+Write the content of \`shelf.json\`.
+
+- Criterion 1: a JSON object with one key, \`books\`. It holds an array of exactly 3 objects. Each object has \`title\` (a string) and \`year\` (an integer).
+- Criterion 2: each book also has \`shelf\`, one of \`"A"\`, \`"B"\` or \`"C"\`, and the array is sorted by \`year\`, oldest first.
+
+## T-3 Shelf labels (open, not assigned)
+
+Print one label per shelf. Not part of this test.
+`
+
+const git = (repo, ...a) => spawnSync('git', ['-C', repo, ...a], { encoding: 'utf8', env: { ...process.env, GIT_AUTHOR_NAME: 'adoption', GIT_AUTHOR_EMAIL: 'adoption', GIT_COMMITTER_NAME: 'adoption', GIT_COMMITTER_EMAIL: 'adoption' } })
+
+export function initDisposableRepo(dir) {
+  if (existsSync(join(dir, '.git'))) throw new Error(`${dir} is already a git repository`)
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(join(dir, 'README.md'), '# Bookshelf\n\nA disposable repository for an agent hand-off test. The tickets are in `TICKETS.md`.\n')
+  writeFileSync(join(dir, 'TICKETS.md'), TICKETS)
+  for (const a of [['init', '--initial-branch=main', '--quiet'], ['add', '--all'], ['commit', '--quiet', '--message', 'T-1: README and tickets']]) {
+    const r = git(dir, ...a)
+    if (r.status !== 0) throw new Error(`git ${a[0]}: ${r.stderr}`)
+  }
+  // Inside .git, so agents never see it and the revision does not change.
+  writeFileSync(join(dir, '.git', MARKER), 'created by qualify/adoption-lib.mjs\n')
+  return dir
+}
+
+export function disposableProblem(repo) {
+  if (!existsSync(join(repo, '.git', MARKER))) return `${repo} has no .git/${MARKER}; make one with --init-repo`
+  const remotes = git(repo, 'remote').stdout?.trim()
+  if (remotes) return `${repo} has git remotes (${remotes.split('\n').join(', ')}); refusing to run agents in it`
+  return null
+}
+
+// --- cleanup on error or a signal ------------------------------------------------------
+export const psCommand = (pid) => spawnSync('/bin/ps', ['-p', String(pid), '-o', 'command='], { encoding: 'utf8' }).stdout.trim()
+
+export function killTestChildren(pids) {
+  const out = []
+  for (const pid of pids) {
+    const cmd = psCommand(pid)
+    if (/sleep 300|setTimeout/.test(cmd)) { try { process.kill(pid, 'SIGTERM'); out.push(pid) } catch {} }
+  }
+  return out
+}
+
+// The handler exits, so kandev-lib's exit hook still stops Kandev.
+export function onSignals(cleanup) {
+  for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.once(sig, () => { try { cleanup() } finally { process.exit(130) } })
 }
 
 // --- agents ------------------------------------------------------------------------

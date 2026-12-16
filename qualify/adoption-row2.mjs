@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Adoption gate row 2 through Kandev: interrupt a worker with a running child process, and restart afox between delivery and acknowledgement.
 
-import { spawn, spawnSync } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { randomBytes } from 'node:crypto'
 import { join } from 'node:path'
@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url'
 import { isAlive, parseArgs, startKandev } from './kandev-lib.mjs'
 import { gooseDb, startOllamaRecorder, wireEvents } from './kandev-bookshelf.mjs'
 import {
-  LIVE, connectKandev, ids, kandevReply, log, ollamaPs, registerAgent, removeCodexAuthLink, requireFreeMemory, sendPrompt, sleep,
+  LIVE, connectKandev, ids, kandevReply, killTestChildren, log, ollamaPs, ollamaSnapshot, onSignals, psCommand, registerAgent, removeCodexAuthLink, requireFreeMemory, sendPrompt, sleep,
   stripTag, unloadModel, waitFor, waitIdle, wireIdentity, wireReply, wireUsage,
 } from './adoption-lib.mjs'
 
@@ -26,7 +26,6 @@ const FAKE_FLAGS = { 'fake-child': '--child-job --chunks 400 --chunk-ms 150', fa
 // The fake agent starts a child on every prompt with --child-job, so only the interrupt part uses that variant.
 const agentFor = (part, kind) => (kind === 'fake' && part === 'interrupt' ? 'fake-child' : kind)
 const req = () => `REQ-${randomBytes(3).toString('hex').toUpperCase()}`
-const psCommand = (pid) => spawnSync('/bin/ps', ['-p', String(pid), '-o', 'command='], { encoding: 'utf8' }).stdout.trim()
 const ledgerRead = (file) => (existsSync(file) ? readFileSync(file, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [])
 const ledgerAdd = (file, e) => appendFileSync(file, JSON.stringify({ at: new Date().toISOString(), pid: process.pid, ...e }) + '\n')
 
@@ -45,6 +44,7 @@ async function interrupt(k, ctx, kind) {
   await gooseGuard(ctx, role, name)
   const startedAt = Date.now()
   await sendPrompt(k, role, prompt)
+  ctx.open.set(role.sid, role.taskId)
   log(`${name}: session ${role.sid}, waiting for the child process`)
 
   const childPid = () => {
@@ -55,7 +55,7 @@ async function interrupt(k, ctx, kind) {
   let pid = null, seenAt = null
   await waitFor(`${name}: a running child`, async () => {
     const p = childPid()
-    if (p && isAlive(p)) { pid ||= p; seenAt ||= Date.now() }
+    if (p && isAlive(p)) { pid ||= p; seenAt ||= Date.now(); ctx.children.add(p) }
     const w = wireReply(ctx.wireDir, r)
     if (w.stopReason) throw new Error(`the turn ended before the cancel: ${w.stopReason}; reply ${w.text.slice(0, 200)}`)
     return pid && Date.now() - seenAt > 3000
@@ -76,15 +76,17 @@ async function interrupt(k, ctx, kind) {
   const list = await k.messages(role.sid)
   const sessionAfterCancel = await k.session(role.sid)
   const turnRec = list.turns.find((t) => t.id === turn)
+  if (kind === 'goose') ctx.ollamaSnapshots.push({ after: name, ...(await ollamaSnapshot(ctx.ollama)) })
 
   await k.call('session.stop', { session_id: role.sid, task_id: role.taskId })
+  ctx.open.delete(role.sid)
   const stopped = await waitFor('the session to stop', async () => { const s = await k.session(role.sid); return !LIVE.includes(s.state) && s.state }, { timeout: 60000 }).catch((e) => `not stopped: ${e.message}`)
   await sleep(3000)
   alive.afterStop3s = isAlive(pid)
   let cleanup = 'not needed'
   if (alive.afterStop3s) {
     const cmd = psCommand(pid)
-    if (/sleep 300|setTimeout/.test(cmd)) { process.kill(pid, 'SIGTERM'); cleanup = `killed by the runner (${cmd})` } else cleanup = `left alone, pid now runs "${cmd}"`
+    cleanup = killTestChildren([pid]).length ? `killed by the runner (${cmd})` : `left alone, pid now runs "${cmd}"`
   }
   const rec = {
     name, kind, request: r, sid: role.sid, taskId: role.taskId, prompt,
@@ -152,6 +154,7 @@ async function restart(k, ctx, kind) {
   await gooseGuard(ctx, role, name)
   const a0 = ids()
   await sendPrompt(k, role, `Request ${req()}. Reply with exactly one line containing only: ${a0.nonce} ${a0.asg}`)
+  ctx.open.set(role.sid, role.taskId)
   await waitIdle(k, role.sid, a0.nonce)
   const cases = []
   for (const crash of ['delivered', 'sending', 'before-send']) {
@@ -168,17 +171,19 @@ async function restart(k, ctx, kind) {
     const wirePrompts = wireEvents(ctx.wireDir).filter((e) => e.dir === 'in' && e.msg?.method === 'session/prompt' && JSON.stringify(e.msg.params).includes(a.nonce)).length
     const wireReplies = wireEvents(ctx.wireDir).filter((e) => e.dir === 'out' && e.msg?.params?.update?.sessionUpdate === 'agent_message_chunk' && String(e.msg.params.update.content?.text).includes(a.nonce)).length
     const final = entries.at(-1)
+    const delivered = list.messages.filter((m) => m.author_type === 'user' && String(m.content).includes(a.nonce)).length
     const c = {
       crash, ...a, sender, recovery, ledger: entries,
-      kandevUserMessagesWithNonce: list.messages.filter((m) => m.author_type === 'user' && String(m.content).includes(a.nonce)).length,
+      kandevUserMessagesWithNonce: delivered,
       wirePromptsWithNonce: wirePrompts, wireChunksWithNonce: wireReplies,
-      outcome: final?.state === 'acked' && wirePrompts === 1 ? 'RESOLVED ONCE' : final?.state === 'unknown' && wirePrompts <= 1 ? 'EXPLICIT UNKNOWN' : `FAIL (${final?.state}, ${wirePrompts} prompts)`,
+      outcome: final?.state === 'acked' && final.exact === true && wirePrompts === 1 && delivered === 1 ? 'RESOLVED ONCE' : final?.state === 'unknown' && wirePrompts <= 1 ? 'EXPLICIT UNKNOWN' : `FAIL (${final?.state}, ${wirePrompts} prompts)`,
       wire: wireReply(ctx.wireDir, a.nonce),
     }
     cases.push(c)
     log(`${name} ${crash}: ${c.outcome}; Kandev user messages with the nonce ${c.kandevUserMessagesWithNonce}, prompts on the wire ${wirePrompts}; ledger ${entries.map((e) => e.state).join(' > ')}`)
   }
   await k.call('session.stop', { session_id: role.sid, task_id: role.taskId }).catch(() => {})
+  ctx.open.delete(role.sid)
   const rec = { name, kind, sid: role.sid, taskId: role.taskId, cases }
   writeFileSync(join(ctx.outDir, `${name}.json`), JSON.stringify(rec, null, 1))
   if (kind === 'goose') await unloadModel(ctx.ollama, ctx.model)
@@ -192,13 +197,14 @@ async function runAll(args, { outDir: rawOut, home, kinds, parts, port }) {
   mkdirSync(wireDir, { recursive: true })
   const ollama = args.opt('ollama', '127.0.0.1:11434')
   const proxyPort = Number(args.opt('proxy-port', 11503))
-  const ctx = { outDir, wireDir, ollama, port, model: args.opt('model', 'qwen3.5:4b'), memFloor: Number(args.opt('mem-floor', 40)), memory: [], agents: {} }
+  const ctx = { outDir, wireDir, ollama, port, model: args.opt('model', 'qwen3.5:4b'), memFloor: Number(args.opt('mem-floor', 40)), memory: [], ollamaSnapshots: [], agents: {}, children: new Set(), open: new Map() }
   const proxy = kinds.includes('goose') ? await startOllamaRecorder(outDir, { upHost: ollama.split(':')[0], upPort: ollama.split(':')[1], proxyPort, numCtx: Number(args.opt('num-ctx', 32768)) }) : null
   const results = []
   let k = null, authLink = null
   try {
     k = await startKandev({ ...args, port, home, isolateHome: true, env: { KANDEV_SERVER_HOST: '127.0.0.1' } })
     log(`kandev ${k.version}, home ${k.home}`)
+    onSignals(() => { killTestChildren(ctx.children); if (kinds.includes('codex')) removeCodexAuthLink(k) })
     for (const kind of new Set(parts.flatMap((p) => kinds.map((x) => agentFor(p, x))))) {
       ctx.agents[kind] = await registerAgent(k, kind, {
         outDir, wireDir, model: ctx.model, proxyPort, fakeFlags: FAKE_FLAGS[kind] ?? '', writable: [outDir],
@@ -208,14 +214,20 @@ async function runAll(args, { outDir: rawOut, home, kinds, parts, port }) {
     for (const kind of kinds) {
       for (const part of parts) {
         try { results.push(await (part === 'interrupt' ? interrupt : restart)(k, ctx, kind)) }
-        catch (e) { results.push({ name: `${part}-${kind}`, error: e.message }); log(`${part}-${kind}: ERROR ${e.message}`) }
+        catch (e) {
+          results.push({ name: `${part}-${kind}`, error: e.message })
+          log(`${part}-${kind}: ERROR ${e.message}`)
+          for (const [sid, task] of ctx.open) await k.call('session.stop', { session_id: sid, task_id: task }).catch(() => {})
+          ctx.open.clear()
+        }
       }
     }
   } finally {
-    if (kinds.includes('goose')) { ctx.ollamaPsAtEnd = await ollamaPs(ollama); await unloadModel(ollama, ctx.model) }
+    ctx.killedAtEnd = killTestChildren(ctx.children)
+    if (kinds.includes('goose')) { ctx.ollamaAtEnd = await ollamaSnapshot(ollama); await unloadModel(ollama, ctx.model) }
     if (k && kinds.includes('codex')) authLink = removeCodexAuthLink(k)
     writeFileSync(join(outDir, 'summary.json'), JSON.stringify({
-      kandev: k?.version, when: new Date().toISOString(), model: ctx.model, memory: ctx.memory, codexAuthLinkAtEnd: authLink,
+      kandev: k?.version, when: new Date().toISOString(), model: ctx.model, memory: ctx.memory, ollamaSnapshots: ctx.ollamaSnapshots, ollamaAtEnd: ctx.ollamaAtEnd, childrenKilledAtEnd: ctx.killedAtEnd, codexAuthLinkAtEnd: authLink,
       identity: wireIdentity(wireDir), usage: wireUsage(wireDir),
       results: results.map((r) => r.error ? r : r.cases ? { name: r.name, cases: r.cases.map((c) => ({ crash: c.crash, outcome: c.outcome, ledger: c.ledger.map((e) => e.state) })) }
         : { name: r.name, turn: r.turnResult.wireStopReason, child: r.child.alive, cleanup: r.child.cleanup }),

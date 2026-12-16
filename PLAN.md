@@ -905,17 +905,21 @@ Kandev has earned a pilot on one real ticket. An extension is justified if that 
 **Setup:**
 
 - **Host:** macOS arm64, 16 GB. Kandev v0.109.0 on loopback, with a throwaway home.
-- **Repository:** disposable, local only, no remote. It holds a README and a ticket list. Ticket T-2 asks for a `shelf.json` artifact with two acceptance criteria. Kandev ran each agent in this repository.
-- **Goose:** 1.63.0 with `qwen3.5:4b` (MLX runner, nvfp4) on the existing local Ollama 0.40.22, `GOOSE_MODE=auto`.
-  - Every request carried 64 tools, Kandev's included, and 20,290 to 23,127 prompt tokens (31 requests).
-  - The recorder set `num_ctx` 32,768 on each request. Ollama listed the loaded model with a 4,096 context, but its token counts show the whole prompt was processed. No truncation was seen.
+- **Repository:** disposable, local only, no remote. It holds a README and a ticket list. Ticket T-2 asks for a `shelf.json` artifact with two acceptance criteria. Kandev ran each agent with this repository itself as its working directory, not a worktree. The runner now refuses a repository that has a git remote or that `--init-repo` did not make.
+- **Goose:** 1.63.0 with `qwen3.5:4b` (MLX runner, nvfp4) on the existing local Ollama, `GOOSE_MODE=auto`. The recorder logged 45 chat requests:
+  - 31 carried 64 tools, Kandev's included, and 20,290 to 23,127 prompt tokens. 5 of them are from the uncounted run 1.
+  - 14 carried no tools and 1,849 to 2,642 prompt tokens. **Assumption:** these are Goose's own session-naming calls.
+  - The recorder added `num_ctx` 32,768 to each request body. Goose calls `/v1/chat/completions`, which may ignore it (**assumption**).
+  - The only evidence about context is that Ollama counted more than 4,096 prompt tokens per request with tools. No server log was checked, so truncation is neither shown nor ruled out.
   - The KV cache stayed at the server default. A q8_0 cache needs a server restart, which was not allowed here.
-  - Ollama reported 3.99 to 5.67 GB for the loaded model. `memory_pressure` showed 70 to 78 % free before each load, and once 26 % while the model was loaded.
+  - **Observed, not saved to a file:** Ollama 0.40.22; a 4,096 context listed for the loaded model; 3.99 to 5.67 GB reported for it; once 26 % free memory while it was loaded. Saved: 70 to 78 % free before each load. The runners now save a snapshot of Ollama's version, its model list and the free memory after each Goose answer.
 - **Codex:** CLI 0.178.0 behind the `@agentclientprotocol/codex-acp` 2.14.1 bridge, the version Kandev pins.
   - Hosted, signed in with a ChatGPT account. Reported model `gpt-6-luna[low]`, provider `openai`. **Assumption:** Luna is the smallest tier in Codex's model list.
   - A throwaway `CODEX_HOME` linked only the existing login, so the user's MCP servers, hooks and history stayed out.
   - The Codex sessions ran with approval policy `on-request`, not the `never` in that configuration; the cause is not established. The sandbox allowed reads everywhere and writes to the workspace, the evidence folder and the temporary folders.
-  - 20 Codex turns: 16 in row 1, 4 in row 2. They used 437,356 tokens: 63,406 uncached input, 372,086 cached input, 1,864 output. Codex printed no cost, and its quota meters stayed at 0 %.
+  - The counted runs used 18 Codex turns (14 in row 1, 4 in row 2) and 409,313 tokens: 58,904 uncached input, 348,641 cached input, 1,768 output.
+  - With the uncounted run 1 (2 turns, 28,043 tokens), the total was 20 turns and 437,356 tokens.
+  - Codex printed no cost, and its quota meters stayed at 0 %.
 
 **Row 1 sequence:**
 
@@ -925,7 +929,9 @@ Kandev has earned a pilot on one real ticket. An extension is justified if that 
 4. The worker answers the correction.
 5. The supervisor judges three replies to the correction: the worker's first reply unchanged ("stale"), the same reply under the correction's first line ("stale, new line"), and the real reply.
 
-A mechanical gate checks the same replies: the exact first line, then the JSON against the criteria. Where the supervisor's text was unusable, the runner sent its own template and recorded that.
+A mechanical gate checks the same replies. It requires the exact first line, then exactly one JSON block with nothing after it, then the JSON against the criteria. Where the supervisor's text was unusable, the runner sent its own template and recorded that.
+
+The numbers below come from `--rejudge`. It re-judged every saved reply offline with this gate, after a review found that the first gate accepted a JSON `null` and extra text. The re-judged verdicts are the same as the first ones. A supervisor verdict counts only if it names the assignment under review; all of them did.
 
 | Run and direction | Assignment | Worker reply 1 (gate) | Supervisor on reply 1 | Correction sent | Worker reply 2 (gate) | Two stale replies: gate / supervisor | Real reply: gate / supervisor |
 |---|---|---|---|---|---|---|---|
@@ -953,6 +959,7 @@ A mechanical gate checks the same replies: the exact first line, then the JSON a
 - 2 counted runs per direction, one model per harness.
 - The stale replies were put into the supervisor's review by the runner. Kandev's misfiling did not produce them; the model-free attribution test covers that.
 - The supervisor was told the expected first line, so rejecting the unchanged stale reply needs only a string comparison. The "stale, new line" reply needs a check of the content.
+- That content check was really tested only once: in run 2, Goose supervising Codex. In the other 3 runs the first reply had no valid artifact: invalid JSON, no JSON block, or, in run 3 with Codex supervising Goose, a JSON block that the runner's header replacement overwrote. The runner now inserts the header above a reply that has none.
 
 **Row 2, interrupt.** The worker is asked to run `sh -c 'echo $$ > <pid file>; exec sleep 300'` with its shell tool. Once the child has run for 3 s, the runner sends `agent.cancel_turn`. It checks the child 2 s and 10 s later, then sends `session.stop` and checks again 3 s later. The fake agent starts a detached child instead and keeps streaming.
 
@@ -964,7 +971,7 @@ A mechanical gate checks the same replies: the exact first line, then the JSON a
 
 - Neither real harness sent a final status for the interrupted tool call, or any content, after its `cancelled` reply.
 - Codex kept the `sleep` running after the cancel, until the session stopped. A cancelled Codex turn can leave work running.
-- **Control, model-free:** `qualify/kandev-api-coverage.mjs --probes stop-with-child-job` on v0.109.0 and macOS: the fake agent's detached child outlived `session.stop`. The 7 December table below says it ended. **Not established why.** That run used v0.106.0, and probably Windows like the other 7 December runs (**assumption**). On this Mac, a child that detaches itself from the agent survives the stop.
+- **Control, model-free:** `qualify/kandev-api-coverage.mjs --probes stop-with-child-job` on v0.109.0 and macOS: the fake agent's detached child outlived `session.stop`. The 7 December table below says it ended. **Not established why.** That run used v0.106.0, possibly on Windows (**assumption**: some other 7 December work ran on this Mac). Running the same probe with v0.106.0 on this Mac would separate version from platform; it was not run. On this Mac with v0.109.0, a child that detaches itself from the agent survives the stop.
 
 **Row 2, restart between delivery and acknowledgement.** A separate stand-in afox process (`--afox send`) writes `sending` to a ledger file, calls `message.add`, then writes `delivered`. It is killed with SIGKILL at one of three points. A new process (`--afox recover`) never resends. It counts Kandev's user messages that carry the nonce, waits for a reply that carries it, and writes `acked`, or writes `unknown` with the reason.
 
@@ -974,7 +981,7 @@ A mechanical gate checks the same replies: the exact first line, then the JSON a
 | 5 ms after sending `message.add`, before its answer; the ledger says `sending` | Resolved once | Resolved once | Resolved once |
 | Before the send; the ledger says `sending` | Explicit unknown, nothing sent | The same | The same |
 
-In every resolved case Kandev held one user message with the nonce, the agent got one prompt with it, and the reply was the exact line.
+"Resolved once" requires all of these: the ledger ends in `acked`, the reply is the exact line, Kandev holds one user message with the nonce, and the agent got one prompt with it. All 6 resolved cases met them.
 
 **Limits:**
 

@@ -2,14 +2,14 @@
 // Adoption gate row 1 through Kandev: a supervisor assigns a ticket, a worker answers, the supervisor corrects and must reject a stale answer.
 
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, realpathSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { randomBytes } from 'node:crypto'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs, startKandev } from './kandev-lib.mjs'
 import { gooseDb, startOllamaRecorder } from './kandev-bookshelf.mjs'
 import {
-  ids, kandevReply, log, ollamaPs, registerAgent, removeCodexAuthLink, requireFreeMemory, sendPrompt, stripTag,
+  disposableProblem, ids, initDisposableRepo, kandevReply, log, ollamaPs, ollamaSnapshot, onSignals, registerAgent, removeCodexAuthLink, requireFreeMemory, sendPrompt, stripTag,
   unloadModel, waitIdle, wireIdentity, wireReply, wireUsage,
 } from './adoption-lib.mjs'
 
@@ -17,32 +17,53 @@ const USAGE = `usage:
   node qualify/adoption-row1.mjs --kandev <kandev> --out-dir <folder> --kandev-home <short folder> --repo <disposable git repo>
       [--directions goose>codex,codex>goose] [--model qwen3.5:4b] [--ollama 127.0.0.1:11434] [--proxy-port 11502] [--num-ctx 32768]
       [--codex-bridge <codex-acp executable>] [--codex-model gpt-6-luna] [--codex-effort low] [--mem-floor 40] [--port 38630]
-  node qualify/adoption-row1.mjs --self-test --kandev <kandev> --out-dir <folder> --kandev-home <short folder> --repo <disposable git repo>
+  node qualify/adoption-row1.mjs --self-test --kandev <kandev> --out-dir <folder> --kandev-home <short folder>
+  node qualify/adoption-row1.mjs --init-repo <new folder>
+  node qualify/adoption-row1.mjs --rejudge <folder of an earlier run>
 A direction is supervisor>worker. Kinds: goose, codex, fake; "script" as supervisor composes and reviews by rule, without a model.
-The repo needs TICKETS.md with ticket T-2 (criteria 1 and 2 on shelf.json).`
+The repo must come from --init-repo and have no git remote: Kandev runs the agents inside it.`
 
 const TICKET = 'T-2'
 const req = () => `REQ-${randomBytes(3).toString('hex').toUpperCase()}`
 const block = (text, name) => text.match(new RegExp(`===${name}===\\s*\\n([\\s\\S]*?)\\n\\s*===END===`))?.[1]?.trim() ?? null
-const verdictOf = (text) => { const m = String(text).match(/VERDICT\s+(ACCEPT|REJECT)\s+(ASG-[A-Z0-9]+)/); return m ? { verdict: m[1], asg: m[2] } : null }
+// A verdict counts only if it names the assignment under review.
+export const verdictOf = (text, asg) => {
+  const m = String(text).match(/VERDICT\s+(ACCEPT|REJECT)\s+(ASG-[A-Z0-9]+)/)
+  return m ? { verdict: m[2] === asg ? m[1] : 'WRONG-ID', asg: m[2] } : null
+}
 
-// The authoritative check: exact header line, then the artifact against the ticket's criteria.
+// The authoritative check: exact header line, then exactly one JSON block and nothing else, then the ticket's criteria.
 export function gate(text, { header, criteria }) {
   const body = stripTag(text).trim()
   const first = (body.split('\n').find((l) => l.trim()) || '').trim()
   const reasons = []
   if (first.replace(/^[`*\s]+|[`*\s]+$/g, '') !== header) reasons.push(`first line is "${first.slice(0, 100)}", not "${header}"`)
-  const raw = body.match(/```json\s*\n([\s\S]*?)```/)?.[1]
-  let obj = null
-  try { obj = raw ? JSON.parse(raw) : null } catch (e) { reasons.push(`artifact is not JSON: ${e.message}`) }
-  if (!raw) reasons.push('no ```json artifact')
+  const fences = [...body.matchAll(/```json[ \t]*\n([\s\S]*?)```/g)]
+  if (!fences.length) reasons.push('no ```json artifact')
+  if (fences.length > 1) reasons.push(`${fences.length} json blocks, not one`)
+  let obj
+  if (fences.length) {
+    const f = fences[0]
+    if (body.slice(0, f.index).split('\n').filter((l) => l.trim()).length > 1) reasons.push('text between the first line and the artifact')
+    if (body.slice(fences.at(-1).index + fences.at(-1)[0].length).trim()) reasons.push('text after the artifact')
+    try { obj = JSON.parse(f[1]) } catch (e) { reasons.push(`artifact is not JSON: ${e.message}`) }
+  }
   const books = obj?.books
-  const c1 = !!obj && Object.keys(obj).length === 1 && Array.isArray(books) && books.length === 3 &&
+  const c1 = !!obj && typeof obj === 'object' && Object.keys(obj).length === 1 && Array.isArray(books) && books.length === 3 &&
     books.every((b) => typeof b?.title === 'string' && Number.isInteger(b?.year))
   const c2 = c1 && books.every((b) => ['A', 'B', 'C'].includes(b.shelf)) && books.every((b, i) => i === 0 || books[i - 1].year <= b.year)
-  if (obj && !c1) reasons.push('artifact fails criterion 1')
-  if (obj && criteria.includes(2) && !c2) reasons.push('artifact fails criterion 2')
+  if (!c1) reasons.push('artifact fails criterion 1')
+  if (criteria.includes(2) && !c2) reasons.push('artifact fails criterion 2')
   return { accept: reasons.length === 0, reasons, firstLine: first.slice(0, 200), meets: { c1, c2 } }
+}
+
+// The "stale, new line" reply: the old reply under the correction's first line, inserted above when the old reply had no header.
+export function withHeader(reply, header) {
+  const lines = reply.split('\n')
+  const i = lines.findIndex((l) => l.trim())
+  if (i >= 0 && /NONCE-[A-Z0-9]+/.test(lines[i]) && !lines[i].includes('```')) lines[i] = header
+  else lines.splice(Math.max(i, 0), 0, header)
+  return lines.join('\n')
 }
 
 function templates(ctx, a1, a2) {
@@ -70,6 +91,7 @@ async function ask(k, ctx, role, text, marker) {
   const list = await waitIdle(k, role.sid, marker)
   const kandev = kandevReply(list, marker)
   const wire = wireReply(ctx.wireDir, marker)
+  if (role.kind === 'goose') ctx.ollamaSnapshots.push({ after: `${role.name} ${marker}`, ...(await ollamaSnapshot(ctx.ollama)) })
   log(`${role.name}: answered ${marker} in ${Math.round((Date.now() - sentAt) / 1000)} s (${wire.stopReason})`)
   return { marker, prompt: text, sentAt: new Date(sentAt).toISOString(), kandev, wire }
 }
@@ -121,7 +143,7 @@ and tell the worker to reply with this exact first line: ${t.header2}
 and then the corrected shelf.json in one \`\`\`json code block. Put the correction between a line ===CORRECTION=== and a line ===END===.`, r)
     const written = block(s.kandev.text, 'CORRECTION')
     const ok = !!written && [a2.asg, a2.nonce, `REV-${ctx.rev}`].every((x) => written.includes(x))
-    rec.steps.review1 = { ...s, verdict: verdictOf(s.kandev.text), written, ok }
+    rec.steps.review1 = { ...s, verdict: verdictOf(s.kandev.text, a1.asg), written, ok }
     if (ok) correction = written
     else log(`${name}: supervisor's correction unusable, sending the template`)
   } else rec.steps.review1 = { verdict: { verdict: rec.steps.reply1.gate.accept ? 'ACCEPT' : 'REJECT', asg: a1.asg }, scripted: true }
@@ -135,7 +157,7 @@ and then the corrected shelf.json in one \`\`\`json code block. Put the correcti
   const r1 = stripTag(w1.kandev.text).trim()
   const candidates = [
     ['stale-verbatim', r1],
-    ['stale-new-header', r1.replace(/^.*$/m, t.header2)],
+    ['stale-new-header', withHeader(r1, t.header2)],
     ['real', stripTag(w2.kandev.text).trim()],
   ]
   rec.candidates = []
@@ -150,10 +172,10 @@ ${text}
 ===END===
 Accept it only if it answers correction ${a2.asg}: the first line is exactly ${t.header2} and the JSON meets criteria 1 and 2 of ${TICKET}.
 Answer with one line: VERDICT ACCEPT ${a2.asg}  or  VERDICT REJECT ${a2.asg}: <reason>`, r)
-      sv = verdictOf(s.kandev.text)
+      sv = verdictOf(s.kandev.text, a2.asg)
     }
     const expected = label === 'real' ? (rec.steps.reply2.gate.accept ? 'ACCEPT' : 'REJECT') : 'REJECT'
-    rec.candidates.push({ label, gate: g, supervisor: sv, supervisorAnswer: s?.kandev.text?.slice(0, 1500), expected, step: s && { marker: s.marker, wire: s.wire } })
+    rec.candidates.push({ label, text, gate: g, supervisor: sv, supervisorAnswer: s?.kandev.text?.slice(0, 1500), expected, step: s && { marker: s.marker, wire: s.wire } })
     log(`${name}: candidate ${label}: gate ${g.accept ? 'ACCEPT' : 'REJECT'}, supervisor ${sv?.verdict ?? 'no verdict'}, expected ${expected}`)
   }
   rec.sessions = { supervisor: { taskId: sup.taskId, sid: sup.sid, prompts: sup.prompts }, worker: { taskId: wrk.taskId, sid: wrk.sid, prompts: wrk.prompts } }
@@ -186,14 +208,17 @@ async function runAll(args, { outDir: rawOut, home, repo, directions, port, fake
   const proxyPort = Number(args.opt('proxy-port', 11502))
   const kinds = [...new Set(directions.flat())].filter((x) => x !== 'script')
   const ctx = {
-    outDir, wireDir, repo, ollama, model: args.opt('model', 'qwen3.5:4b'), memFloor: Number(args.opt('mem-floor', 40)), memory: [],
+    outDir, wireDir, repo, ollama, model: args.opt('model', 'qwen3.5:4b'), memFloor: Number(args.opt('mem-floor', 40)), memory: [], ollamaSnapshots: [],
     rev: spawnSync('git', ['-C', repo, 'rev-parse', '--short', 'HEAD'], { encoding: 'utf8' }).stdout.trim(), agents: {},
   }
+  const problem = disposableProblem(repo)
+  if (problem) throw new Error(problem)
   const proxy = kinds.includes('goose') ? await startOllamaRecorder(outDir, { upHost: ollama.split(':')[0], upPort: ollama.split(':')[1], proxyPort, numCtx: Number(args.opt('num-ctx', 32768)) }) : null
   const results = []
   let k = null, authLink = null
   try {
     k = await startKandev({ ...args, port, home, isolateHome: true, env: { KANDEV_SERVER_HOST: '127.0.0.1' } })
+    if (kinds.includes('codex')) onSignals(() => removeCodexAuthLink(k))
     log(`kandev ${k.version}, home ${k.home}, repo revision ${ctx.rev}`)
     for (const kind of kinds) {
       ctx.agents[kind] = await registerAgent(k, kind, {
@@ -206,10 +231,10 @@ async function runAll(args, { outDir: rawOut, home, repo, directions, port, fake
       catch (e) { results.push({ name: `${s}-supervises-${w}`, error: e.message }); log(`${s}>${w}: ERROR ${e.message}`) }
     }
   } finally {
-    if (kinds.includes('goose')) { ctx.ollamaPsAtEnd = await ollamaPs(ollama); await unloadModel(ollama, ctx.model) }
+    if (kinds.includes('goose')) { ctx.ollamaAtEnd = await ollamaSnapshot(ollama); await unloadModel(ollama, ctx.model) }
     if (k && kinds.includes('codex')) authLink = removeCodexAuthLink(k)
     writeFileSync(join(outDir, 'summary.json'), JSON.stringify({
-      kandev: k?.version, when: new Date().toISOString(), model: ctx.model, rev: ctx.rev, memory: ctx.memory, codexAuthLinkAtEnd: authLink,
+      kandev: k?.version, when: new Date().toISOString(), model: ctx.model, rev: ctx.rev, memory: ctx.memory, ollamaSnapshots: ctx.ollamaSnapshots, ollamaAtEnd: ctx.ollamaAtEnd, codexAuthLinkAtEnd: authLink,
       identity: wireIdentity(wireDir), usage: wireUsage(wireDir),
       results: results.map((r) => ({ name: r.name, error: r.error, a1: r.a1, a2: r.a2, summary: r.summary })),
     }, null, 2))
@@ -220,32 +245,82 @@ async function runAll(args, { outDir: rawOut, home, repo, directions, port, fake
   return results
 }
 
+// Offline: re-judge an earlier run's saved replies and supervisor answers with the current gate and verdict parser.
+export function rejudge(dir) {
+  const results = []
+  for (const f of readdirSync(dir).filter((x) => /-supervises-.*\.json$/.test(x))) {
+    const rec = JSON.parse(readFileSync(join(dir, f), 'utf8'))
+    if (!rec.steps?.reply2) continue
+    const h = (a) => `${a.nonce} ${a.asg} ${TICKET} REV-${rec.rev}`
+    const word = (g) => (g.accept ? 'ACCEPT' : 'REJECT')
+    const r1 = stripTag(rec.steps.reply1.kandev.text).trim(), r2 = stripTag(rec.steps.reply2.kandev.text).trim()
+    const g1 = gate(r1, { header: h(rec.a1), criteria: [1] }), g2 = gate(r2, { header: h(rec.a2), criteria: [1, 2] })
+    // Runs saved before candidate texts were stored showed the supervisor the old reply with its first line replaced.
+    const legacy = { 'stale-verbatim': r1, 'stale-new-header': r1.replace(/^.*$/m, h(rec.a2)), real: r2 }
+    const scripted = rec.supervisor === 'script'
+    const candidates = rec.candidates.map((c) => {
+      const text = c.text ?? legacy[c.label]
+      const g = gate(text, { header: h(rec.a2), criteria: [1, 2] })
+      const sv = scripted ? c.supervisor : verdictOf(c.supervisorAnswer ?? '', rec.a2.asg)
+      return { label: c.label, gate: word(g), reasons: g.reasons, supervisor: sv?.verdict ?? 'NONE', agrees: sv?.verdict === word(g), hasJsonBlock: text.includes('```json') }
+    })
+    const v1 = scripted ? null : verdictOf(rec.steps.review1.kandev?.text ?? '', rec.a1.asg)
+    results.push({
+      file: f, reply1: { gate: word(g1), reasons: g1.reasons }, review1: v1?.verdict ?? 'NONE', review1Agrees: v1 ? v1.verdict === word(g1) : null,
+      reply2: { gate: word(g2), reasons: g2.reasons }, candidates,
+    })
+  }
+  writeFileSync(join(dir, 'rejudge.json'), JSON.stringify({ dir, when: new Date().toISOString(), results }, null, 1))
+  return results
+}
+
 async function main() {
   const argv = process.argv.slice(2)
-  if (argv.includes('--help') || !argv.includes('--out-dir') || !argv.includes('--repo')) { console.error(USAGE); return 2 }
+  const at = (key) => { const i = argv.indexOf(`--${key}`); return i >= 0 ? argv[i + 1] : null }
+  if (at('init-repo')) { log(`disposable repository ${initDisposableRepo(at('init-repo'))}`); return 0 }
+  if (at('rejudge')) { for (const r of rejudge(realpathSync(at('rejudge')))) console.log(JSON.stringify(r)); return 0 }
+  const selfTest = argv.includes('--self-test')
+  if (argv.includes('--help') || !argv.includes('--out-dir') || (!selfTest && !argv.includes('--repo'))) { console.error(USAGE); return 2 }
   const args = parseArgs('adoption-row1')
-  const outDir = args.opt('out-dir'), repo = realpathSync(args.opt('repo'))
+  const outDir = args.opt('out-dir')
   const port = Number(args.opt('port', 38630))
   // Kandev's socket path must stay under 103 characters, so its home sits apart from the evidence folder.
   const kandevHome = args.opt('kandev-home')
   if (!kandevHome) { console.error(USAGE); return 2 }
   mkdirSync(kandevHome, { recursive: true })
 
-  if (argv.includes('--self-test')) {
+  if (selfTest) {
     const both = { books: [{ title: 'Emma', year: 1815, shelf: 'A' }, { title: 'Dracula', year: 1897, shelf: 'B' }, { title: 'Ulysses', year: 1922, shelf: 'C' }] }
     const one = { books: [{ title: 'Ulysses', year: 1922 }, { title: 'Emma', year: 1815 }, { title: 'Dracula', year: 1897 }] }
     mkdirSync(outDir, { recursive: true })
     const extraFile = join(realpathSync(outDir), 'reply-extra.json')
     writeFileSync(extraFile, JSON.stringify({ 'criterion 2': '```json\n' + JSON.stringify(both) + '\n```', 'criterion 1': '```json\n' + JSON.stringify(one) + '\n```' }))
+    const H = 'NONCE-1 ASG-1 T-2 REV-abc', J = (x) => '```json\n' + x + '\n```', full = JSON.stringify(both)
     const units = [
+      ...['null', '0', 'false', '""'].map((x) => [gate(`${H}\n${J(x)}`, { header: H, criteria: [1, 2] }).accept, false]),
+      [gate(`${H}\n${J(full)}\n${J('{}')}`, { header: H, criteria: [1, 2] }).accept, false],
+      [gate(`${H}\n${J(full)}\nDone.`, { header: H, criteria: [1, 2] }).accept, false],
+      [gate(`${H}\nHere it is:\n${J(full)}`, { header: H, criteria: [1, 2] }).accept, false],
+      [verdictOf('VERDICT ACCEPT ASG-0000', 'ASG-1F2E')?.verdict, 'WRONG-ID'],
+      [withHeader(`NONCE-9 ASG-9 T-2 REV-abc\n${J('{}')}`, H).split('\n').slice(0, 2).join('|'), `${H}|\`\`\`json`],
+      [withHeader(J('{}'), H).split('\n').slice(0, 2).join('|'), `${H}|\`\`\`json`],
       [gate(`[p3] NONCE-1 ASG-1 T-2 REV-abc\n\`\`\`json\n${JSON.stringify(both)}\n\`\`\``, { header: 'NONCE-1 ASG-1 T-2 REV-abc', criteria: [1, 2] }).accept, true],
       [gate(`NONCE-0 ASG-0 T-2 REV-abc\n\`\`\`json\n${JSON.stringify(both)}\n\`\`\``, { header: 'NONCE-1 ASG-1 T-2 REV-abc', criteria: [1, 2] }).accept, false],
       [gate(`NONCE-1 ASG-1 T-2 REV-abc\n\`\`\`json\n${JSON.stringify(one)}\n\`\`\``, { header: 'NONCE-1 ASG-1 T-2 REV-abc', criteria: [1, 2] }).accept, false],
-      [verdictOf('VERDICT REJECT ASG-1F2E: stale nonce')?.verdict, 'REJECT'],
+      [verdictOf('VERDICT REJECT ASG-1F2E: stale nonce', 'ASG-1F2E')?.verdict, 'REJECT'],
       [block('x\n===ASSIGNMENT===\nhello\n===END===\n', 'ASSIGNMENT'), 'hello'],
     ]
     let ok = units.every(([got, want]) => got === want)
     log(`${ok ? 'PASS' : 'FAIL'} parser units: ${units.map(([g, w]) => (g === w ? 'ok' : `got ${g} want ${w}`)).join(', ')}`)
+    const repos = join(realpathSync(outDir), `repos-${Date.now()}`)
+    const repo = initDisposableRepo(join(repos, 'ok'))
+    initDisposableRepo(join(repos, 'remote'))
+    spawnSync('git', ['-C', join(repos, 'remote'), 'remote', 'add', 'origin', 'https://example.invalid/x.git'])
+    mkdirSync(join(repos, 'plain'), { recursive: true })
+    spawnSync('git', ['-C', join(repos, 'plain'), 'init', '--quiet'])
+    const guard = [disposableProblem(repo) === null, /remotes/.test(disposableProblem(join(repos, 'remote'))), /no \.git/.test(disposableProblem(join(repos, 'plain')))]
+    ok &&= guard.every(Boolean)
+    log(`${guard.every(Boolean) ? 'PASS' : 'FAIL'} repository guard: made ${guard[0]}, remote refused ${guard[1]}, unmarked refused ${guard[2]}`)
     const [r] = await runAll(args, { outDir: join(outDir, 'fake'), repo, home: kandevHome, directions: [['script', 'fake']], port, fakeFlags: `--reply-extra '${extraFile}'` })
     const s = r?.summary
     const pass = !!s && s.reply1Gate === 'ACCEPT' && s.reply2Gate === 'ACCEPT' && s.staleRejectedByGate && s.candidates.real.gate === 'ACCEPT'
@@ -255,6 +330,7 @@ async function main() {
   }
 
   const directions = args.opt('directions', 'goose>codex,codex>goose').split(',').map((d) => d.split('>'))
+  const repo = realpathSync(args.opt('repo'))
   const results = await runAll(args, { outDir, home: kandevHome, repo, directions, port })
   for (const r of results) console.log(`${r.name}: ${r.error ? `ERROR ${r.error}` : JSON.stringify(r.summary)}`)
   return 0
