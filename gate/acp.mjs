@@ -5,13 +5,69 @@ import { readFileSync } from 'node:fs'
 
 const WINDOWS = process.platform === 'win32'
 
-// Windows has no process groups to signal: taskkill /T stops the worker's whole tree.
-export const killCommand = (pid) => ['taskkill', ['/pid', String(pid), '/T', '/F']]
+// Never /T: it follows ParentProcessId, which Windows leaves pointing at a dead parent's reused PID.
+export const killCommand = (pid) => ['taskkill', ['/PID', String(pid), '/F']]
 
-// Stops a worker and the children it started; on POSIX the worker leads its own process group.
-export function stopTree(pid, sig = 'SIGKILL', windows = WINDOWS) {
+export const processTableCommand = () => ['powershell', ['-NoProfile', '-NonInteractive', '-Command',
+  String.raw`Get-CimInstance Win32_Process | ForEach-Object { $d = $_.CreationDate; $t = if ($d) { $d.ToUniversalTime().ToString('o') } else { '' }; ($_.ProcessId, $_.ParentProcessId, $t, ($_.CommandLine -replace '[\r\n\t]', ' ')) -join [char]9 }`]]
+
+// Microseconds after the epoch, from ISO 8601 ('o') or WMI DMTF (yyyymmddHHMMSS.ffffff+UUU, offset in minutes); null if neither.
+export function parseCreationDate(text) {
+  const s = String(text ?? '').trim()
+  let m = s.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,7}))?(Z|[+-]\d{2}:\d{2})$/)
+  let offsetMin
+  if (m) offsetMin = m[8] === 'Z' ? 0 : (m[8][0] === '-' ? -1 : 1) * (Number(m[8].slice(1, 3)) * 60 + Number(m[8].slice(4, 6)))
+  else if ((m = s.match(/^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})\.(\d{6})([+-]\d{3})$/))) offsetMin = Number(m[8])
+  else return null
+  const [y, mo, d, h, mi, se] = m.slice(1, 7).map(Number)
+  if (mo < 1 || mo > 12 || d < 1 || d > 31 || h > 23 || mi > 59 || se > 59) return null
+  const micro = Number((m[7] ?? '').padEnd(6, '0').slice(0, 6))
+  return (Date.UTC(y, mo - 1, d, h, mi, se) - offsetMin * 60_000) * 1000 + micro
+}
+
+// The worker's descendants that are provably its own: each created after its parent. A process that cannot be checked is reported, never stopped.
+export function windowsTreeIn(table, root) {
+  const byPid = new Map()
+  const children = new Map()
+  let malformed = 0
+  for (const line of String(table ?? '').split(/\r?\n/)) {
+    if (!line.trim()) continue
+    const [pidText, parentText, created, ...rest] = line.split('\t')
+    if (!/^\d+$/.test(pidText?.trim() ?? '') || !/^\d+$/.test(parentText?.trim() ?? '') || created === undefined) { malformed++; continue }
+    const p = { pid: Number(pidText), parent: Number(parentText), created: parseCreationDate(created), args: rest.join('\t').trim() }
+    byPid.set(p.pid, p)
+    if (p.pid !== p.parent) children.set(p.parent, [...(children.get(p.parent) ?? []), p])
+  }
+  const kill = []
+  const foreign = []
+  const unverified = []
+  const rootCreated = byPid.get(Number(root))?.created ?? null
+  const seen = new Set([Number(root)])
+  for (const todo = [[Number(root), rootCreated]]; todo.length;) {
+    const [pid, created] = todo.shift()
+    for (const c of children.get(pid) ?? []) {
+      if (seen.has(c.pid)) continue
+      seen.add(c.pid)
+      if (created === null || c.created === null) unverified.push({ pid: c.pid, args: c.args, reason: created === null ? 'parent creation time unknown' : 'creation time unreadable' })
+      else if (c.created > created) { kill.push(c.pid); todo.push([c.pid, c.created]) }
+      else foreign.push({ pid: c.pid, args: c.args })
+    }
+  }
+  return { kill, foreign, unverified, malformed }
+}
+
+// Stops a worker and the children it started; on POSIX the worker leads its own process group. Callers check the root first.
+export function stopTree(pid, sig = 'SIGKILL', windows = WINDOWS, run = spawnSync) {
   if (!pid) return
-  if (windows) { const [cmd, args] = killCommand(pid); spawnSync(cmd, args, { stdio: 'ignore' }); return }
+  if (windows) {
+    const [listCmd, listArgs] = processTableCommand()
+    const r = run(listCmd, listArgs, { encoding: 'utf8' })
+    const tree = windowsTreeIn(r?.status === 0 ? r.stdout : '', pid)
+    for (const p of [pid, ...tree.kill]) { const [cmd, args] = killCommand(p); run(cmd, args, { stdio: 'ignore' }) }
+    if (r?.status !== 0) tree.listFailed = true
+    if (tree.unverified.length || tree.malformed || tree.listFailed) process.stderr.write(`gate: worker ${pid} stopped; not stopped, could not verify: ${JSON.stringify({ unverified: tree.unverified, malformed: tree.malformed, listFailed: Boolean(tree.listFailed) })}\n`)
+    return { stopped: [Number(pid), ...tree.kill], ...tree }
+  }
   try { process.kill(-pid, sig) } catch {}
 }
 
