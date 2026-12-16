@@ -21,6 +21,7 @@ export const POLICY = Object.freeze({
   version: 2,
   escalateAtCycle: 4,
   retryLimit: 2, // reassignments of one assignment; the next one parks the ticket as blocked
+  rejectLimit: 3, // rejected replies after which the coordinator treats a worker as lost
   severities: ['Critical', 'Important', 'Minor', 'Nitpick'],
   dispositions: ['fixed', 'follow-up', 'rejected'],
   verdicts: ['pass', 'fail', 'blocked'],

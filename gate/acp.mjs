@@ -1,26 +1,38 @@
 // One assignment, one ACP worker process; resolves only after it exits, so no worker outlives a call.
 
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 
-export function askOnce({ command, cwd, prompt, timeoutMs = 120_000, killGraceMs = 2_000 }) {
+const WINDOWS = process.platform === 'win32'
+
+// Windows has no process groups to signal: taskkill /T stops the worker's whole tree.
+export const killCommand = (pid) => ['taskkill', ['/pid', String(pid), '/T', '/F']]
+
+// Stops a worker and the children it started; on POSIX the worker leads its own process group.
+export function stopTree(pid, sig = 'SIGKILL', windows = WINDOWS) {
+  if (!pid) return
+  if (windows) { const [cmd, args] = killCommand(pid); spawnSync(cmd, args, { stdio: 'ignore' }); return }
+  try { process.kill(-pid, sig) } catch {}
+}
+
+export function askOnce({ command, cwd, prompt, timeoutMs = 120_000, killGraceMs = 2_000, onSpawn }) {
   return new Promise((resolve) => {
     const [cmd, ...args] = command
-    // Its own process group, so stopping the worker also stops the children it started.
-    const p = spawn(cmd, args, { cwd, stdio: ['pipe', 'pipe', 'ignore'], detached: true })
+    const p = spawn(cmd, args, { cwd, stdio: ['pipe', 'pipe', 'ignore'], detached: !WINDOWS })
+    if (p.pid) onSpawn?.(p.pid)
     const pending = new Map()
     let buf = ''
     let id = 0
     let text = ''
     let done = false
-    const signal = (sig) => { try { process.kill(-p.pid, sig) } catch {} }
+    const signal = (sig) => stopTree(p.pid, sig)
 
     const finish = (result) => {
       if (done) return
       done = true
       clearTimeout(timer)
-      if (!p.pid || p.exitCode !== null || p.signalCode !== null) { signal('SIGKILL'); return resolve(result) }
+      if (!p.pid || p.exitCode !== null || p.signalCode !== null) { if (!WINDOWS) signal('SIGKILL'); return resolve(result) }
       const hard = setTimeout(() => signal('SIGKILL'), killGraceMs)
-      p.once('exit', () => { clearTimeout(hard); signal('SIGKILL'); resolve(result) })
+      p.once('exit', () => { clearTimeout(hard); if (!WINDOWS) signal('SIGKILL'); resolve(result) }) // the group may outlive its leader
       p.stdin.end()
       signal('SIGTERM')
     }

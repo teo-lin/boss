@@ -2,11 +2,11 @@
 
 import { spawnSync } from 'node:child_process'
 import { createHmac, randomBytes } from 'node:crypto'
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, unlinkSync, writeFileSync, writeSync } from 'node:fs'
+import { closeSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { askOnce } from './acp.mjs'
+import { askOnce, stopTree } from './acp.mjs'
 import { POLICY, apply, canClose, createTicket, mergeCheck, needs, replay } from './gate.mjs'
 
 // --- processes ------------------------------------------------------------------
@@ -51,14 +51,22 @@ export function logPath(repo, ticket) {
 }
 
 const keys = new Map()
-function key() {
+// Only start creates a key: a missing key for an existing log is reported, never silently replaced.
+export function key(create = false) {
   const file = process.env.AFOX_GATE_KEY_FILE || join(homedir(), '.config', 'afox', 'gate-key')
-  if (!keys.has(file)) {
+  if (keys.has(file)) return keys.get(file)
+  if (!existsSync(file)) {
+    if (!create) throw new Error(`gate key missing or changed: there is no key at ${file}`)
     mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
-    try { writeFileSync(file, randomBytes(32).toString('hex'), { mode: 0o600, flag: 'wx' }) } catch (e) { if (e.code !== 'EEXIST') throw e }
-    keys.set(file, readFileSync(file, 'utf8').trim())
+    const tmp = `${file}.${process.pid}.tmp`
+    writeFileSync(tmp, randomBytes(32).toString('hex'), { mode: 0o600 })
+    try { linkSync(tmp, file) } catch (e) { if (e.code !== 'EEXIST') throw e } finally { unlinkSync(tmp) } // a whole key or none, even with two starts at once
   }
-  return keys.get(file)
+  if (process.platform !== 'win32' && statSync(file).mode & 0o077) throw new Error(`the gate key ${file} is readable by group or others; run chmod 600 on it`)
+  const k = readFileSync(file, 'utf8').trim()
+  if (!/^[0-9a-f]{64}$/.test(k)) throw new Error(`the gate key ${file} is empty or malformed`)
+  keys.set(file, k)
+  return k
 }
 const mac = (text) => createHmac('sha256', key()).update(text).digest('hex')
 
@@ -71,7 +79,8 @@ export function readLog(file) {
     let r
     try { r = JSON.parse(line) } catch { r = null }
     const { hash, ...rest } = r ?? {}
-    if (r?.seq !== i || r.prev !== prev || hash !== mac(JSON.stringify(rest))) throw new Error(`the gate log ${file} is broken at line ${i + 1}`)
+    if (r?.seq !== i || r.prev !== prev) throw new Error(`the gate log ${file} is broken at line ${i + 1}`)
+    if (hash !== mac(JSON.stringify(rest))) throw new Error(`the gate log ${file} is broken at line ${i + 1}${i === 0 ? ': gate key missing or changed, or the line was edited' : ''}`)
     prev = hash
     return r
   })
@@ -103,8 +112,13 @@ function checkAnchor(records, anchor, file) {
 
 const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
 
+function alive(pid) {
+  try { process.kill(pid, 0); return true } catch (e) { return e.code === 'EPERM' }
+}
+
 function lock(file) {
   const path = `${file}.lock`
+  let pid = NaN
   for (let i = 0; i < 600; i++) {
     try {
       const fd = openSync(path, 'wx')
@@ -114,23 +128,22 @@ function lock(file) {
     } catch (e) {
       if (e.code !== 'EEXIST') throw e
     }
+    try { pid = Number(readFileSync(path, 'utf8')) } catch { pid = NaN }
+    if (pid && !alive(pid)) throw new Error(`the gate log is locked by process ${pid}, which is gone; remove ${path}`)
     sleep(50)
   }
-  let pid = NaN
-  try { pid = Number(readFileSync(path, 'utf8')) } catch {}
-  let alive = false
-  try { process.kill(pid, 0); alive = true } catch (e) { alive = e.code === 'EPERM' }
-  throw new Error(alive ? `the gate log is locked by running process ${pid}; try again later` : `the gate log is locked by process ${pid || 'unknown'}, which is gone; remove ${path}`)
+  throw new Error(`the gate log is locked by running process ${pid || 'unknown'}; try again later`)
 }
 
-// Under the lock, fn gets the checked records and append(record), which writes, syncs and anchors each line.
-function withLog({ repo, ticket, bdArgs = [] }, fn) {
+// fn runs under the lock; a line after the anchored head blocks every write but `anchor`, so none is anchored unexamined.
+function withLog({ repo, ticket, bdArgs = [] }, fn, { allowUnanchored = false } = {}) {
   const file = logPath(repo, ticket)
   mkdirSync(dirname(file), { recursive: true })
   const unlock = lock(file)
   try {
     const records = readLog(file)
-    checkAnchor(records, readAnchor(repo, bdArgs, ticket), file)
+    const unanchored = checkAnchor(records, readAnchor(repo, bdArgs, ticket), file)
+    if (unanchored && !allowUnanchored) throw new Error(`the gate log has ${unanchored} line after the head anchored in Beads (a crash, or a forged line); check it with status, then run anchor`)
     const append = (record) => {
       const line = { seq: records.length, prev: records.at(-1)?.hash ?? null, at: new Date().toISOString(), ...record }
       const full = { ...line, hash: mac(JSON.stringify(line)) }
@@ -158,6 +171,7 @@ const startOf = (records) => records.findLast((r) => r.kind === 'start')
 const closedInBeads = (records) => records.some((r) => r.kind === 'action' && r.action === 'close' && r.ok === true)
 const lastClose = (records) => records.findLast((r) => r.kind === 'action' && r.action === 'close') // an intent last means a close was interrupted
 const lostBefore = (records, id) => records.some((r) => r.kind === 'action' && r.action === 'dispatch' && r.lost && r.assignment === id)
+const rejections = (records, id) => records.filter((r) => r.kind === 'event' && r.event.type === 'report' && r.event.delivery === id && !r.ok).length
 
 export function load({ repo, ticket, bdArgs = [] }) {
   const file = logPath(repo, ticket)
@@ -180,6 +194,7 @@ export function start({ repo, ticket, branch, criteria, bdArgs = [], policy = PO
   if (!branch) throw new Error('start needs the ticket branch')
   tipOf(repo, branch)
   createTicket({ ticket, criteria, policy }) // validates before anything is created
+  key(true)
   return withLog({ repo, ticket, bdArgs }, ({ records, append, file }) => {
     if (records.length) throw new Error(`the gate for ${ticket} has already started`)
     const open = beadsView(repo, bdArgs, ticket, null).afoxGates.filter((g) => g.status !== 'closed')
@@ -256,17 +271,47 @@ function normalise(repo, report) {
   return full ? { ...report, revision: full } : { ...report, revision: null, unresolvedRevision: raw }
 }
 
-// Only a lost worker gets a successor (and counts toward the retry limit); a rejected reply's assignment is delivered again.
+// --- workers left by a crashed afox ----------------------------------------------
+const workerFile = (ctx, pid) => join(dirname(logPath(ctx.repo, ctx.ticket)), `${ctx.ticket}.worker-${pid}.json`)
+
+function runs(pid, command) {
+  if (process.platform === 'win32') {
+    const image = `"${basename(command[0]).toLowerCase().replace(/\.exe$/, '')}.exe"`
+    return run('tasklist', ['/FI', `PID eq ${pid}`, '/FO', 'CSV', '/NH']).out.toLowerCase().includes(image)
+  }
+  return run('ps', ['-ww', '-o', 'args=', '-p', String(pid)]).out === command.join(' ')
+}
+
+// A live PID is stopped only if it still runs the recorded command; a dead leader's POSIX group can only hold its own orphans.
+export function reap(ctx) {
+  const dir = dirname(logPath(ctx.repo, ctx.ticket))
+  const prefix = `${ctx.ticket}.worker-`
+  const stopped = []
+  if (!existsSync(dir)) return stopped
+  for (const name of readdirSync(dir).filter((n) => n.startsWith(prefix) && n.endsWith('.json'))) {
+    const path = join(dir, name)
+    let w
+    try { w = JSON.parse(readFileSync(path, 'utf8')) } catch { w = null }
+    const ours = Boolean(w?.pid) && (alive(w.pid) ? runs(w.pid, w.command) : process.platform !== 'win32')
+    if (ours) { stopTree(w.pid); stopped.push(w.pid) }
+    unlinkSync(path)
+  }
+  return stopped
+}
+
+// Only a lost worker, or one whose replies were rejected rejectLimit times, gets a successor (and counts toward the retry limit).
 export async function dispatch({ repo, ticket, bdArgs = [], agent, timeoutMs, killGraceMs }) {
   const ctx = { repo, ticket, bdArgs }
+  const leftovers = reap(ctx)
   const { records, state } = load(ctx)
   const need = needs(state)
-  if (!need) return { outcome: 'closed', decision: state.decision }
-  if (need.blocked) return { outcome: 'blocked', reason: need.blocked }
+  if (!need) return { outcome: 'closed', decision: state.decision, leftovers }
+  if (need.blocked) return { outcome: 'blocked', reason: need.blocked, leftovers }
   const waiting = need.waitingOn[0]
+  const spent = waiting && (lostBefore(records, waiting) || rejections(records, waiting) >= (state.policy.rejectLimit ?? Infinity))
   let s = state
   let a
-  if (waiting && !lostBefore(records, waiting)) {
+  if (waiting && !spent) {
     a = state.assignments[waiting]
   } else {
     const assignmentId = token('ASG')
@@ -279,15 +324,25 @@ export async function dispatch({ repo, ticket, bdArgs = [], agent, timeoutMs, ki
     s = r.state
     a = r.assignment
   }
-  const reply = await askOnce({ command: agent, cwd: repo, prompt: brief(s, a), timeoutMs, killGraceMs })
+  let pidFile = null
+  const onSpawn = (pid) => {
+    pidFile = workerFile(ctx, pid)
+    writeFileSync(pidFile, JSON.stringify({ pid, command: agent, assignment: a.id, at: new Date().toISOString() }))
+  }
+  let reply
+  try {
+    reply = await askOnce({ command: agent, cwd: repo, prompt: brief(s, a), timeoutMs, killGraceMs, onSpawn })
+  } finally {
+    if (pidFile) unlinkSync(pidFile)
+  }
   if (reply.lost) {
     withLog(ctx, ({ append }) => append({ kind: 'action', action: 'dispatch', ok: false, lost: true, assignment: a.id, reason: reply.lost }))
-    return { outcome: 'lost', assignment: a.id, reason: reply.lost }
+    return { outcome: 'lost', assignment: a.id, reason: reply.lost, leftovers }
   }
-  let report = parseReply(reply.text, s)
+  let report = { ...parseReply(reply.text, s), delivery: a.id }
   if (['develop', 'dispose'].includes(a.stage)) report = normalise(repo, report)
   const res = record(ctx, report)
-  return { outcome: res.ok ? 'applied' : 'rejected', assignment: a.id, reason: res.reason, phase: res.state.phase }
+  return { outcome: res.ok ? 'applied' : 'rejected', assignment: a.id, reason: res.reason, phase: res.state.phase, leftovers }
 }
 
 function closeReason(s) {
@@ -310,10 +365,17 @@ export function close(ctx) {
     if (!canClose(s)) check = { ok: false, reason: `the gate has not reached a decision (phase ${s.phase})` }
     else if (s.decision.outcome !== 'done') check = { ok: true }
     else check = mergeCheck(s, tip)
-    if (!check.ok) { outcome(false, { reason: check.reason }); return check }
-
     const interrupted = lastClose(records)?.intent === true
     const before = beadsView(repo, bdArgs, ticket, st.beadsGate)
+    if (!check.ok) {
+      if (interrupted && before.ticket !== 'closed' && before.gate === 'closed') {
+        bd(repo, bdArgs, ['reopen', st.beadsGate]) // an interrupted close resolved it; the refusal must leave the ticket blocked
+        check = { ...check, reason: `${check.reason}; the afox gate ${st.beadsGate}, resolved by an interrupted close, was re-opened` }
+      }
+      outcome(false, { reason: check.reason })
+      return check
+    }
+
     if (before.ticket === 'closed' && !interrupted) {
       const reason = 'the ticket was closed outside the gate'
       outcome(false, { reason })
@@ -378,9 +440,19 @@ export function status(ctx) {
   }
   return {
     ticket: s.ticket, branch: st.branch, attempt: s.attempt, phase: s.phase, cycle: s.cycle, candidate: s.candidate,
-    needs: needs(s), decision: s.decision, rejected: s.rejected.length, unanchored,
+    needs: needs(s), decision: s.decision, rejected: s.rejected.length, unanchored, ...(unanchored ? { unanchoredLine: records.at(-1) } : {}),
     closedInBeads: closedInBeads(records), beads: { ticket: beads.ticket, gate: beads.gate, gateId: st.beadsGate }, violation,
   }
+}
+
+// After a crash between a write and its anchor: the operator checks the extra line with status, then anchors it.
+export function anchor(ctx) {
+  return withLog(ctx, ({ records }) => {
+    const last = records.at(-1)
+    if (!last) throw new Error('the gate log is empty')
+    bd(ctx.repo, ctx.bdArgs ?? [], ['kv', 'set', anchorKey(ctx.ticket), `${last.seq} ${last.hash}`])
+    return { ok: true, seq: last.seq, hash: last.hash }
+  }, { allowUnanchored: true })
 }
 
 // --- CLI ------------------------------------------------------------------------
@@ -395,9 +467,10 @@ const USAGE = `usage: node gate/service.mjs <command> --repo <dir> --ticket <id>
   close                                         close the Beads ticket if the gate allows it
   merge    --into <branch>                      merge the ticket branch's tip into the checked-out branch
   status                                        the gate's state, cross-checked with Beads
+  anchor                                        anchor a line written just before a crash, after checking it with status
   Every command takes --bd-arg <arg> (repeat), passed to every bd call.`
 
-const OPTIONS = { start: ['branch', 'criterion'], dispatch: ['agent', 'timeout-ms'], edit: ['revision'], unblock: [], reopen: [], close: [], merge: ['into'], status: [] }
+const OPTIONS = { start: ['branch', 'criterion'], dispatch: ['agent', 'timeout-ms'], edit: ['revision'], unblock: [], reopen: [], close: [], merge: ['into'], status: [], anchor: [] }
 
 function parseArgs(argv) {
   const [command, ...rest] = argv
@@ -426,6 +499,7 @@ async function main(argv) {
     case 'close': return close(ctx)
     case 'merge': return merge({ ...ctx, into: o.into })
     case 'status': return status(ctx)
+    case 'anchor': return anchor(ctx)
   }
 }
 
