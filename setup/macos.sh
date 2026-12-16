@@ -28,12 +28,16 @@ fi
 MISSING=""
 
 step "Required"
-for tool in tmux node; do
+for tool in tmux node npm; do
   if command -v "$tool" >/dev/null 2>&1; then
     case "$tool" in
       tmux) say "tmux  $(tmux -V | awk '{print $2}')" ;;
       node) say "node  $(node --version)" ;;
+      npm)  say "npm   $(npm --version)" ;;
     esac
+  elif [ "$tool" = npm ]; then
+    warn "npm is missing (it ships with node; fleet.sh needs it once, to install the yaml and zod packages)    ->  $INSTALL node"
+    MISSING="$MISSING npm"
   else
     warn "$tool is missing    ->  $INSTALL $tool"
     MISSING="$MISSING $tool"
@@ -84,6 +88,10 @@ if [ -n "$MISSING" ]; then
   printf '\nInstall the missing tools above, then re-run this script.\n'
   exit 1
 fi
+
+step "npm packages (yaml, zod)"
+warn_old_node
+install_node_deps "$DIR" || exit 1
 
 step "The fleet command"
 if RC="$(rc_for_shell)"; then

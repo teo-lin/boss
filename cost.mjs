@@ -10,6 +10,7 @@ import { execFileSync } from 'node:child_process'
 import { homedir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { ConfigError, loadPrices } from './config.mjs'
 
 const [mode, manifestPath] = process.argv.slice(2)
 if (!mode || !manifestPath) {
@@ -24,20 +25,13 @@ let manifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
 // fileURLToPath, not URL.pathname: on Windows the pathname keeps a leading slash
 // before the drive (/C:/...), which join() then resolves against the current drive
 // as C:\C:\... and the monitor dies on a file that is plainly there.
-const prices = readPrices(join(dirname(fileURLToPath(import.meta.url)), 'prices.yml'))
-
-// Same shape as roles.mjs's parser: top-level key, one level of indented scalars.
-// Keys here carry dots (claude.opus), so the key pattern is wider than roles.mjs's.
-function readPrices(path) {
-  const out = {}
-  let current = null
-  for (const line of readFileSync(path, 'utf8').split('\n')) {
-    if (/^\s*#/.test(line) || line.trim() === '') continue
-    let m
-    if ((m = line.match(/^([A-Za-z0-9_.-]+):\s*$/))) current = out[m[1]] = {}
-    else if (current && (m = line.match(/^\s+([a-z_]+):\s*([0-9.]+)\s*$/))) current[m[1]] = Number(m[2])
-  }
-  return out
+let prices
+try {
+  prices = loadPrices(join(dirname(fileURLToPath(import.meta.url)), 'prices.yml'))
+} catch (e) {
+  if (!(e instanceof ConfigError)) throw e
+  console.error(e.message)
+  process.exit(1)
 }
 
 const tmux = (...args) => {

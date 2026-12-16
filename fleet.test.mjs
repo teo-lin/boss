@@ -4,7 +4,7 @@ import { test, beforeEach, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -306,6 +306,17 @@ test('a roles.mjs that fails after printing roles builds nothing', { skip: !hasT
   assert.equal(owned().length, 0)
 })
 
+test('a malformed roles file prints only its named error and builds nothing', { skip: !hasTmux }, () => {
+  const bad = join(dir, 'badroles')
+  mkdirSync(bad, { recursive: true })
+  writeFileSync(join(bad, 'providers.yml'), readFileSync(join(dir, 'providers.yml')))
+  writeFileSync(join(bad, 'roles.yml'), readFileSync(join(dir, 'roles.yml'), 'utf8').replace('prompt:', 'promt:'))
+  const r = spawnSync(FLEET, [sessionId(), dir], { env: { ...env, FLEET_ROLES: join(bad, 'roles.yml') }, encoding: 'utf8', cwd: dir })
+  assert.equal(r.status, 2, r.stdout + r.stderr)
+  assert.equal(r.stderr, 'roles.yml: role ONE: unknown field "promt"; allowed: name, provider, tools, prompt\n')
+  assert.equal(owned().length, 0)
+})
+
 test('pane commands run under sh, not a default-shell that cannot parse POSIX (fish)', { skip: !hasTmux }, async () => {
   const fishy = join(dir, 'fishy')
   mkdirSync(fishy, { recursive: true })
@@ -356,22 +367,69 @@ test("a brief with UTF-8, a control byte, a quote and a trailing ';' reaches the
   }
 })
 
+// An npm that records `npm ci` and installs nothing, so no setup test reaches the network or rewrites this repo's node_modules.
+function fakeNpm() {
+  const d = join(dir, 'fakenpm')
+  mkdirSync(d, { recursive: true })
+  writeFileSync(join(d, 'npm'), `#!/bin/sh\n[ "$1" = --version ] && { echo 10.0.0; exit 0; }\nprintf '%s\\n' "$*" >> '${join(d, 'calls')}'\n`)
+  chmodSync(join(d, 'npm'), 0o755)
+  return d
+}
+
+test('setup reinstalls a node_modules whose hashes, versions or files do not match the lockfile', { skip: !existsSync(join(dirname(FLEET), 'node_modules', '.package-lock.json')) }, () => {
+  const npmDir = fakeNpm()
+  const calls = join(npmDir, 'calls')
+  const deps = join(dir, 'deps')
+  const fresh = () => {
+    rmSync(deps, { recursive: true, force: true })
+    rmSync(calls, { force: true })
+    for (const f of ['package.json', 'package-lock.json', 'node_modules']) cpSync(join(dirname(FLEET), f), join(deps, f), { recursive: true })
+  }
+  const run = () => spawnSync('/bin/sh', ['-c', '. "$1/setup/common.sh"; install_node_deps "$2"', 'sh', dirname(FLEET), deps],
+    { env: { ...process.env, PATH: `${npmDir}:${process.env.PATH}` }, encoding: 'utf8' })
+  const hidden = join(deps, 'node_modules', '.package-lock.json')
+  fresh()
+  const intact = run()
+  assert.equal(intact.status, 0, intact.stderr)
+  assert.match(intact.stdout, /already installed at the locked versions and hashes/)
+  assert.ok(!existsSync(calls), 'an intact node_modules was reinstalled')
+  const damage = {
+    'wrong integrity': () => writeFileSync(hidden, readFileSync(hidden, 'utf8').replace(/"integrity": "sha512-./, '"integrity": "sha512-X')),
+    'missing package.json': () => rmSync(join(deps, 'node_modules', 'zod', 'package.json')),
+    'no record of an install': () => rmSync(hidden),
+  }
+  for (const [what, act] of Object.entries(damage)) {
+    fresh()
+    act()
+    const r = run()
+    assert.equal(r.status, 0, what + r.stderr)
+    assert.match(readFileSync(calls, 'utf8'), /^ci --ignore-scripts/, what)
+  }
+})
+
 test('setup stops with a clear message when zsh, or its flock support, is missing, on macOS and Linux', { skip: !hasTmux }, () => {
   const farm = join(dir, 'farm')
   const stubs = join(dir, 'setupstubs')
   for (const d of [farm, stubs, join(stubs, 'linux')]) mkdirSync(d, { recursive: true })
-  // Every tool from /bin and /usr/bin but zsh, so "zsh absent" holds wherever this runs.
+  // Every tool from /bin and /usr/bin but zsh and npm, so "absent" holds wherever this runs.
   const linked = new Set(readdirSync(farm))
   const link = (target, name) => { if (!linked.has(name)) { symlinkSync(target, join(farm, name)); linked.add(name) } }
   for (const d of ['/bin', '/usr/bin']) {
-    for (const f of readdirSync(d)) if (!f.startsWith('zsh')) link(join(d, f), f)
+    for (const f of readdirSync(d)) if (!f.startsWith('zsh') && f !== 'npm') link(join(d, f), f)
   }
   for (const t of ['tmux', 'node']) link(spawnSync('sh', ['-c', `command -v ${t}`], { encoding: 'utf8' }).stdout.trim(), t)
+  const alone = (t) => {
+    const d = join(dir, `${t}bin`)
+    mkdirSync(d, { recursive: true })
+    if (!existsSync(join(d, t))) symlinkSync(spawnSync('sh', ['-c', `command -v ${t}`], { encoding: 'utf8' }).stdout.trim(), join(d, t))
+    return d
+  }
+  const npmDir = fakeNpm()
   writeFileSync(join(stubs, 'zsh'), '#!/bin/sh\n[ "$1" = --version ] && { echo "zsh 5.0 (stub)"; exit 0; }\nexit 1\n')
   writeFileSync(join(stubs, 'linux', 'uname'), '#!/bin/sh\necho Linux\n')
   chmodSync(join(stubs, 'zsh'), 0o755)
   chmodSync(join(stubs, 'linux', 'uname'), 0o755)
-  const realZsh = dirname(spawnSync('sh', ['-c', 'command -v zsh'], { encoding: 'utf8' }).stdout.trim())
+  const realZsh = alone('zsh')
   const setup = (path) => spawnSync('/bin/sh', [join(dirname(FLEET), 'setup.sh'), '--minimal'],
     { env: { HOME: home, SHELL: '/bin/bash', PATH: path }, encoding: 'utf8' })
   const home = join(dir, 'setuphome')
@@ -386,7 +444,11 @@ test('setup stops with a clear message when zsh, or its flock support, is missin
     assert.equal(noFlock.status, 1, os + noFlock.stdout + noFlock.stderr)
     assert.match(noFlock.stderr, /no zsh\/system module with flock support/)
     assert.deepEqual(rcFiles(), [], 'a failed setup wired fleet into the rc file')
-    const ok = setup(`${os}${farm}:${realZsh}`)
+    const noNpm = setup(`${os}${farm}:${realZsh}`)
+    assert.equal(noNpm.status, 1, os + noNpm.stdout + noNpm.stderr)
+    assert.match(noNpm.stderr, /npm is missing/)
+    assert.deepEqual(rcFiles(), [], 'a setup without npm wired fleet into the rc file')
+    const ok = setup(`${os}${farm}:${npmDir}:${realZsh}`)
     assert.equal(ok.status, 0, os + ok.stdout + ok.stderr)
     assert.match(ok.stdout, /zsh {3}\d/)
     assert.match(readFileSync(join(home, rcFiles()[0]), 'utf8'), /fleet\(\)/)

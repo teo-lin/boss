@@ -62,6 +62,32 @@ rc_for_shell() {
   esac
 }
 
+# warn_old_node — config.mjs and `node --test` need node 18 or newer.
+warn_old_node() {
+  node -e 'process.exit(Number(process.versions.node.split(".")[0]) < 18 ? 1 : 0)' 2>/dev/null ||
+    warn "node $(node --version) is older than 18; fleet.sh's config loader needs 18 or newer    ->  upgrade node"
+}
+
+# install_node_deps <afox-dir> — npm ci from package-lock.json, which pins each package's version and sha512.
+install_node_deps() {
+  _dir="$1"
+  _ndir="$_dir"
+  # node on Windows is a native binary and cannot open a /c/... path.
+  if command -v cygpath >/dev/null 2>&1; then _ndir="$(cygpath -w "$_dir")"; fi
+  # Skip only if npm's own record of the last install holds every locked package with the locked hash and version.
+  if node -e 'const d = process.argv[1], fs = require("fs"), rd = (p) => JSON.parse(fs.readFileSync(d + "/" + p)); const want = rd("package-lock.json").packages, have = rd("node_modules/.package-lock.json").packages; for (const [k, v] of Object.entries(want)) if (k && (have[k]?.integrity !== v.integrity || have[k]?.version !== v.version || rd(k + "/package.json").version !== v.version)) process.exit(1)' "$_ndir" >/dev/null 2>&1; then
+    say "already installed at the locked versions and hashes"
+    return 0
+  fi
+  say "npm ci (versions and sha512 hashes from package-lock.json)"
+  if (cd "$_dir" && npm ci --ignore-scripts --no-audit --no-fund --no-update-notifier >/dev/null); then
+    say "installed"
+  else
+    warn "npm ci failed — fleet.sh cannot read roles.yml without these packages"
+    return 1
+  fi
+}
+
 # set_env_key <.env> <KEY> <value> — add or replace one key, leaving the rest alone.
 set_env_key() {
   _env="$1"; _key="$2"; _val="$3"

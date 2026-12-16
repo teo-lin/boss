@@ -102,6 +102,15 @@ else
   exit 1
 fi
 
+step "npm packages (yaml, zod)"
+if ! command -v npm >/dev/null 2>&1; then
+  warn "npm is not on PATH. It ships with node; fleet.sh needs it once, to install the yaml and zod packages."
+  warn "reinstall node from nodejs.org with npm included, then re-run this script."
+  exit 1
+fi
+warn_old_node
+install_node_deps "$DIR" || exit 1
+
 if [ -z "$MINIMAL" ]; then
   step "beads (issue tracking)"
   if command -v bd >/dev/null 2>&1; then

@@ -36,9 +36,16 @@ session_id() {
   print -r -- "$id"
 }
 no_session() { echo "no tmux session '${1:-(current)}'; nothing done" >&2; exit 1 }
+need_node() {
+  command -v node >/dev/null 2>&1 || { echo "node required to read roles.yml" >&2; exit 1 }
+  [ -f "$DIR/node_modules/yaml/package.json" ] && [ -f "$DIR/node_modules/zod/package.json" ] || {
+    echo "afox's config loader needs its npm packages: run 'npm ci --ignore-scripts' in $DIR (or re-run setup.sh)" >&2; exit 1
+  }
+}
 
 if [ "$1" = "--cost" ]; then
   shift
+  need_node
   CSESS="$(session_id "$1")"
   [ -n "$CSESS" ] || no_session "$1"
   CMAN="$(manifest_for "$CSESS")"
@@ -91,7 +98,7 @@ case "$HOLD_MODE" in
   *) echo "FLEET_HOLD must be user, all or off (got '$HOLD_MODE')" >&2; exit 1 ;;
 esac
 
-command -v node >/dev/null 2>&1 || { echo "node required to read roles.yml" >&2; exit 1 }
+need_node
 # A profile is just a different roles file. FLEET_ROLES takes a bare name next
 # to this script (roles.local.yml) or any path. Resolved after .env is sourced,
 # so a machine can pick its default there instead of exporting it every time.
@@ -120,7 +127,8 @@ ROLES_RC=0
 ROLES_OUT="$(node "$DIR/roles.mjs" "$ROLES_FILE")" || ROLES_RC=$?
 # Killed by a signal (an INT before the traps below exist): there is no error above to point at.
 (( ROLES_RC <= 128 )) || exit $ROLES_RC
-(( ROLES_RC == 0 )) || { echo "roles.mjs produced no roles (see error above)" >&2; exit $ROLES_RC }
+# 2: roles.mjs has already named the bad field.
+(( ROLES_RC == 0 )) || { (( ROLES_RC == 2 )) || echo "roles.mjs produced no roles (see error above)" >&2; exit $ROLES_RC }
 # US (0x1f), not tab: zsh collapses runs of IFS whitespace, so an empty field would shift the rest.
 while IFS=$'\x1f' read -r kind key val tools cmd toolflag bin model style standdown; do
   case "$kind" in

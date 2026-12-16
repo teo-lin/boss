@@ -26,10 +26,20 @@ removing a role needs no code change. Reach for `fleet.sh` only when the *mechan
       Do not fix code yourself. Say plainly when a diff is clean.
 ```
 
-`roles.mjs` parses exactly this shape — top-level scalars, `peer: |`, and a `roles:` list of
-`name` / `provider` / `tools` / `prompt: |`. Anchors, nested maps and inline lists are **not**
-supported in `roles.yml` and parse to garbage without an error. New syntax means editing
-`roles.mjs` too.
+`config.mjs` reads this file as real YAML and checks it against a schema: top-level `repo`,
+`config_dir`, `provider`, `peer`, and a `roles:` list whose entries take only `name` / `provider`
+/ `tools` (one comma-separated string) / `prompt`. A misspelt or unknown field, a wrong type or a
+missing name stops the launch with the file, the role, the field and what was expected:
+
+```
+roles.yml: role DEV: unknown field "promt"; allowed: name, provider, tools, prompt
+roles.yml: role TESTER: field "provider": expected text, got number 5
+```
+
+A new field means adding it to the schema in `config.mjs`.
+
+A `#` line indented inside a `prompt: |` block is prompt text, not a comment: it is sent to the
+agent. Put comments outside the block, at the indent of `prompt:` or less.
 
 ## Provider
 
@@ -91,11 +101,11 @@ it does not restrict — an unlisted tool still works, it just prompts. So:
 `roles.yml` is only correct once the parser agrees:
 
 ```sh
-node roles.mjs roles.yml           # tab-separated CFG/ROLE lines, one ROLE per role
+node roles.mjs roles.yml           # CFG/ROLE lines, fields split by US (0x1f), one ROLE per role
 ```
 
-Each `ROLE` line has 8 tab-separated fields: `ROLE / name / prompt / tools / cmd / tools_flag /
-bin / provider.model`. Check the role count, that the prompt is there, and that `cmd` resolved to
+Each `ROLE` line has 10 fields: `ROLE / name / prompt / tools / cmd / tools_flag / bin /
+provider.model / prompt_style / stand_down`. Check the role count, that the prompt is there, and that `cmd` resolved to
 the CLI you expected with `{model}` filled in ( `{prompt}` and `{tools}` stay — `fleet.sh` fills
 those, shell-quoted). Then re-run `fleet` (only if the user asked) and confirm pane count and `@role` labels:
 

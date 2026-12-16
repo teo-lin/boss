@@ -1,0 +1,12 @@
+{
+  "name": "afox",
+  "private": true,
+  "description": "tmux fleet of agent panes, one role each",
+  "scripts": {
+    "test": "node --test fleet.test.mjs config.test.mjs"
+  },
+  "dependencies": {
+    "yaml": "2.9.1",
+    "zod": "4.6.7"
+  }
+}
