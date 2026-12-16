@@ -25,6 +25,8 @@ mkdir -p "$STATE_DIR"
 chmod 700 "$STATE_DIR" 2>/dev/null || true
 [[ -O $STATE_DIR && ! -L $STATE_DIR ]] || { echo "$STATE_DIR is not a directory you own; refusing to use it" >&2; exit 1 }
 manifest_for() { print -r -- "$STATE_DIR/fleet-${1//[^A-Za-z0-9]/_}.json" }
+# By marker, never by name: "session:fleet" also prefix-matches a user's "fleet-notes".
+owned_windows() { tmux list-windows -t "$1" -F '#{window_id} #{@afox_fleet}' 2>/dev/null | awk '$2=="1"{print $1}' }
 
 if [ "$1" = "--cost" ]; then
   shift
@@ -37,7 +39,7 @@ fi
 if [ "$1" = "--release" ]; then
   shift
   RSESS="${1:-$(tmux display-message -p '#{session_id}')}"
-  HELD_PANES="$(tmux list-panes -t "$RSESS:$WIN" -F '#{pane_id} #{@held}' 2>/dev/null | awk '$2=="1"{print $1}')"
+  HELD_PANES="$(tmux list-panes -s -t "$RSESS" -F '#{pane_id} #{@held} #{@afox_fleet}' 2>/dev/null | awk '$2=="1" && $3=="1"{print $1}')"
   if [ -z "$HELD_PANES" ]; then
     echo "no held panes in $RSESS:$WIN"
     exit 0
@@ -137,8 +139,19 @@ for bin in ${(u)BINS}; do
   }
 done
 
+NEW_WIN=""
 if [ -z "$FLEET_DRY_RUN" ]; then
-  tmux kill-window -t "$SESS:$WIN" 2>/dev/null || true
+  # Interleaved launches half-build both windows; flock, unlike a pid file, frees itself however we die.
+  zmodload zsh/system
+  LOCK="$(manifest_for "$SESS")"
+  LOCK="${LOCK%.json}.lock"
+  : >> "$LOCK"
+  zsystem flock -t 0 -f LOCK_FD "$LOCK" 2>/dev/null || {
+    echo "another fleet launch is still building session $SESS; not starting a second one" >&2; exit 1
+  }
+  OLD_WINDOWS=($(owned_windows "$SESS"))
+  # The old fleet stays up until the new one is complete; a failed build removes only its own window.
+  trap 'if [ -n "$NEW_WIN" ]; then tmux kill-window -t "$NEW_WIN" 2>/dev/null; fi' EXIT
 fi
 
 # -d throughout so panes do not steal focus while the window is being built.
@@ -193,12 +206,17 @@ for i in {1..${#NAMES}}; do
   # is inserted directly after it — creation order comes out reversed, and the
   # roles ended up on the wrong panes. A pane id never changes or renumbers.
   if (( i == 1 )); then
-    PANES+=("$(tmux new-window -dP -F '#{pane_id}' -c "$REPO" -t "$SESS" -n "$WIN" "$cmd")")
+    ids="$(tmux new-window -dP -F '#{window_id} #{pane_id}' -c "$REPO" -t "$SESS" -n "$WIN" "$cmd")"
+    NEW_WIN="${ids%% *}"
+    PANES+=("${ids#* }")
+    tmux set-option -w -t "$NEW_WIN" @afox_fleet 1
   else
     # Split the pane just created, not the window: targeting the window splits
     # whichever pane is active (always pane 0 under -d), which inserted each new
     # pane ahead of the previous one and reversed the order roles.yml declares.
     PANES+=("$(tmux split-window -dP -F '#{pane_id}' -c "$REPO" -t "${PANES[$((i - 1))]}" "$cmd")")
+    # Halving the newest pane each time ran out of rows at 80x24 by the fifth role.
+    tmux select-layout -t "$NEW_WIN" tiled
   fi
 done
 
@@ -206,17 +224,22 @@ if [ -n "$FLEET_DRY_RUN" ]; then
   exit 0
 fi
 
-tmux select-layout -t "$SESS:$WIN" tiled
+tmux select-layout -t "$NEW_WIN" tiled
 
 # Roles live in pane-scoped user options, not pane titles: claude overwrites the
 # title via OSC escape, but it cannot touch a tmux option.
-tmux set-option -w -t "$SESS:$WIN" pane-border-status top
-tmux set-option -w -t "$SESS:$WIN" pane-border-format '#{pane_index}: #{@role} [#{@model}] #{@cost}#{?#{==:#{@held},1}, HELD,}#{?#{==:#{@budget_state},warn}, BUDGET-WARN,}#{?#{==:#{@budget_state},stop}, BUDGET-STOP,}'
+tmux set-option -w -t "$NEW_WIN" pane-border-status top
+tmux set-option -w -t "$NEW_WIN" pane-border-format '#{pane_index}: #{@role} [#{@model}] #{@cost}#{?#{==:#{@held},1}, HELD,}#{?#{==:#{@budget_state},warn}, BUDGET-WARN,}#{?#{==:#{@budget_state},stop}, BUDGET-STOP,}'
 for i in {1..${#NAMES}}; do
   tmux set-option -p -t "${PANES[$i]}" @role "${NAMES[$i]}"
   tmux set-option -p -t "${PANES[$i]}" @model "${MODELS[$i]}"
   tmux set-option -p -t "${PANES[$i]}" @held "${HELD[$i]}"
 done
+
+for w in $OLD_WINDOWS; do
+  tmux kill-window -t "$w" 2>/dev/null || true
+done
+trap - EXIT
 
 # The monitor reads each provider's own session log, so it needs the pane ids and
 # the session ids handed out above — neither exists before the panes do.
@@ -238,7 +261,7 @@ require("fs").writeFileSync(out, JSON.stringify({
   budget_usd: budget ? Number(budget) : null,
   panes,
 }, null, 2))
-' "$MANIFEST" "$SESS" "$WIN" "$REPO" "${CFG[config_dir]}" "${FLEET_BUDGET_USD:-}" "${MANARGS[@]}"
+' "$MANIFEST" "$SESS" "$NEW_WIN" "$REPO" "${CFG[config_dir]}" "${FLEET_BUDGET_USD:-}" "${MANARGS[@]}"
 
 # One monitor per fleet: a respawn reuses the window name, so the previous monitor
 # would never see its window disappear and would poll pane ids that no longer exist.
@@ -259,7 +282,7 @@ echo $! > "$PIDFILE"
 echo "cost monitor: ./fleet.sh --cost   (log: ${MANIFEST%.json}.log)"
 
 # Built with -d to avoid flicker, but the caller asked for it — so show it.
-tmux select-window -t "$SESS:$WIN"
+tmux select-window -t "$NEW_WIN"
 
 # Closing the terminal tab only detaches tmux's client (SIGHUP); the session
 # and its agent processes survive headless without this — kill it all, not
