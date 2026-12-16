@@ -36,7 +36,7 @@ roles:
 ${roles.map((r, i) => `  - name: ${r}\n${i >= 3 ? '    provider: userbot\n' : ''}    prompt: |\n      ${r.toLowerCase()}\n`).join('')}`)
 // Records its arguments, then idles until the server is killed.
 for (const bot of ['sysbot', 'userbot']) {
-  writeFileSync(join(dir, 'bin', bot), `#!/bin/sh\nprintf '%s\\n' "$@" > "${dir}/out/${bot}-$$.args"\nexec sleep 600\n`)
+  writeFileSync(join(dir, 'bin', bot), `#!/bin/sh\nprintf '%s\\n' "$#" "$@" > "${dir}/out/${bot}-$$.args"\nexec sleep 600\n`)
   chmodSync(join(dir, 'bin', bot), 0o755)
 }
 
@@ -75,6 +75,7 @@ after(() => { stopAll(); rmSync(dir, { recursive: true, force: true }) })
 beforeEach(async () => {
   if (!hasTmux) return
   stopAll()
+  for (const f of readdirSync(join(dir, 'out'))) rmSync(join(dir, 'out', f))
   assert.equal(tmux('-f', '/dev/null', 'new-session', '-d', '-s', 't', '-x', '80', '-y', '24', '-n', 'fleet-notes', 'sleep 600').status, 0)
   tmux('set-option', '-g', 'window-size', 'manual')
   tmux('set-option', '-t', 't', 'default-size', '80x24')
@@ -124,4 +125,28 @@ test('two launches at once leave one complete fleet, never a partial one', { ski
   for (const r of runs.filter((r) => r.status !== 0)) assert.match(r.stderr, /another fleet launch/)
   assert.equal(owned().length, 1, JSON.stringify(windows()))
   assert.deepEqual(roleOrder(owned()[0].id), roles)
+})
+
+test("a held pane's first assignment reaches the provider; a bare Enter keeps the brief", { skip: !hasTmux }, async () => {
+  assert.equal(fleet(sessionId(), dir).status, 0)
+  const pane = Object.fromEntries(tmux('list-panes', '-t', owned()[0].id, '-F', '#{@role} #{pane_id}')
+    .stdout.trim().split('\n').map((l) => l.split(' ')))
+  const nonce = `NONCE-${process.pid}-${Date.now()}`
+  const assignment = `implement ${nonce} $(touch ${dir}/out/injected)`
+  tmux('send-keys', '-t', pane.FOUR, '-l', assignment)
+  tmux('send-keys', '-t', pane.FOUR, 'Enter')
+  tmux('send-keys', '-t', pane.FIVE, 'Enter')
+  let got = []
+  for (let t = 0; t < 30 && got.length < 2; t++) {
+    await sleep(100)
+    got = readdirSync(join(dir, 'out')).filter((f) => f.startsWith('userbot-'))
+      .map((f) => readFileSync(join(dir, 'out', f), 'utf8').split('\n'))
+  }
+  const four = got.find((a) => a[1].startsWith('ROLE: FOUR.'))
+  const five = got.find((a) => a[1].startsWith('ROLE: FIVE.'))
+  assert.ok(four && five, JSON.stringify(got))
+  assert.equal(four[0], '1', 'brief and assignment must arrive as one argument')
+  assert.deepEqual(four.slice(2, 4), ['', assignment])
+  assert.deepEqual([five[0], five[2]], ['1', ''])
+  assert.ok(!readdirSync(join(dir, 'out')).includes('injected'), 'the assignment ran as a command')
 })

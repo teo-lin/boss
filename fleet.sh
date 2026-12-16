@@ -179,8 +179,14 @@ for i in {1..${#NAMES}}; do
     tpl="${tpl%%\{session_id\}*}${(q)sid}${tpl#*\{session_id\}}"
   fi
   SIDS+=("$sid")
+  held=0
+  if [[ "$HOLD_MODE" == all || ( "$HOLD_MODE" == user && "${STYLES[$i]}" == user ) ]]; then
+    held=1
+  fi
   if [[ "$tpl" == *'{prompt}'* ]]; then
-    tpl="${tpl%%\{prompt\}*}${(q)PROMPTS[$i]}${tpl#*\{prompt\}}"
+    # A held pane's brief stays a positional argument: hold.sh appends the first line it reads.
+    if (( held )); then brief='"$1"'; else brief="${(q)PROMPTS[$i]}"; fi
+    tpl="${tpl%%\{prompt\}*}${brief}${tpl#*\{prompt\}}"
   fi
   cmd="$tpl"
   # An empty list must drop the flag, not pass an empty argument.
@@ -190,9 +196,9 @@ for i in {1..${#NAMES}}; do
   fi
   # Held panes run hold.sh instead of the provider: the brief is composed but the
   # provider process is not started, so there is no first turn to stand down from.
-  if [[ "$HOLD_MODE" == all || ( "$HOLD_MODE" == user && "${STYLES[$i]}" == user ) ]]; then
+  if (( held )); then
     HELD+=(1)
-    cmd="${(q)HOLD_SH} ${(q)NAMES[$i]} ${(q)cmd}"
+    cmd="${(q)HOLD_SH} ${(q)NAMES[$i]} ${(q)cmd} ${(q)PROMPTS[$i]}"
   else
     HELD+=(0)
   fi
