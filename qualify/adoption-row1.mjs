@@ -2,14 +2,15 @@
 // Adoption gate row 1 through Kandev: a supervisor assigns a ticket, a worker answers, the supervisor corrects and must reject a stale answer.
 
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { randomBytes } from 'node:crypto'
+import { constants as osConstants } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs, startKandev } from './kandev-lib.mjs'
 import { gooseDb, startOllamaRecorder } from './kandev-bookshelf.mjs'
 import {
-  disposableProblem, ids, initDisposableRepo, kandevReply, log, ollamaPs, ollamaSnapshot, onSignals, registerAgent, removeCodexAuthLink, requireFreeMemory, sendPrompt, stripTag,
+  RepoRefusal, disposableProblem, ids, initDisposableRepo, kandevReply, log, ollamaPs, ollamaSnapshot, onSignals, registerAgent, removeCodexAuthLink, requireFreeMemory, sendPrompt, stripTag,
   unloadModel, waitIdle, wireIdentity, wireReply, wireUsage,
 } from './adoption-lib.mjs'
 
@@ -34,11 +35,12 @@ export const verdictOf = (text, asg) => {
 
 // The authoritative check: exact header line, then exactly one JSON block and nothing else, then the ticket's criteria.
 export function gate(text, { header, criteria }) {
-  const body = stripTag(text).trim()
+  const body = stripTag(String(text).replace(/\r\n?/g, '\n')).trim()
   const first = (body.split('\n').find((l) => l.trim()) || '').trim()
   const reasons = []
   if (first.replace(/^[`*\s]+|[`*\s]+$/g, '') !== header) reasons.push(`first line is "${first.slice(0, 100)}", not "${header}"`)
-  const fences = [...body.matchAll(/```json[ \t]*\n([\s\S]*?)```/g)]
+  // A fence closes only at a line end; a JSON string cannot hold a line break, so its backticks never match.
+  const fences = [...body.matchAll(/```json[ \t]*\n([\s\S]*?)```[ \t]*$/gm)]
   if (!fences.length) reasons.push('no ```json artifact')
   if (fences.length > 1) reasons.push(`${fences.length} json blocks, not one`)
   let obj
@@ -212,7 +214,7 @@ async function runAll(args, { outDir: rawOut, home, repo, directions, port, fake
     rev: spawnSync('git', ['-C', repo, 'rev-parse', '--short', 'HEAD'], { encoding: 'utf8' }).stdout.trim(), agents: {},
   }
   const problem = disposableProblem(repo)
-  if (problem) throw new Error(problem)
+  if (problem) throw new RepoRefusal(problem)
   const proxy = kinds.includes('goose') ? await startOllamaRecorder(outDir, { upHost: ollama.split(':')[0], upPort: ollama.split(':')[1], proxyPort, numCtx: Number(args.opt('num-ctx', 32768)) }) : null
   const results = []
   let k = null, authLink = null
@@ -309,6 +311,12 @@ async function main() {
       [gate(`NONCE-1 ASG-1 T-2 REV-abc\n\`\`\`json\n${JSON.stringify(one)}\n\`\`\``, { header: 'NONCE-1 ASG-1 T-2 REV-abc', criteria: [1, 2] }).accept, false],
       [verdictOf('VERDICT REJECT ASG-1F2E: stale nonce', 'ASG-1F2E')?.verdict, 'REJECT'],
       [block('x\n===ASSIGNMENT===\nhello\n===END===\n', 'ASSIGNMENT'), 'hello'],
+      [gate(`${H}\n${J(full)}\n`.replace(/\n/g, '\r\n'), { header: H, criteria: [1, 2] }).accept, true],
+      [gate(`${H}\n${J(full)}\n${J('{}')}`.replace(/\n/g, '\r\n'), { header: H, criteria: [1, 2] }).accept, false],
+      [gate(`${H}\n${J(full)}\nDone.`.replace(/\n/g, '\r\n'), { header: H, criteria: [1, 2] }).accept, false],
+      [gate(`${H}\n${J(full)} Done.`, { header: H, criteria: [1, 2] }).accept, false],
+      [gate(`${H}\n${J(JSON.stringify({ books: both.books.map((b, i) => (i ? b : { ...b, title: 'The ```json `Code` Book```' })) }, null, 2))}`, { header: H, criteria: [1, 2] }).accept, true],
+      [gate(`${H}\n${J(JSON.stringify({ books: both.books.map((b) => ({ ...b, title: '```' })) }))}`, { header: H, criteria: [1, 2] }).accept, true],
     ]
     let ok = units.every(([got, want]) => got === want)
     log(`${ok ? 'PASS' : 'FAIL'} parser units: ${units.map(([g, w]) => (g === w ? 'ok' : `got ${g} want ${w}`)).join(', ')}`)
@@ -318,9 +326,31 @@ async function main() {
     spawnSync('git', ['-C', join(repos, 'remote'), 'remote', 'add', 'origin', 'https://example.invalid/x.git'])
     mkdirSync(join(repos, 'plain'), { recursive: true })
     spawnSync('git', ['-C', join(repos, 'plain'), 'init', '--quiet'])
-    const guard = [disposableProblem(repo) === null, /remotes/.test(disposableProblem(join(repos, 'remote'))), /no \.git/.test(disposableProblem(join(repos, 'plain')))]
-    ok &&= guard.every(Boolean)
-    log(`${guard.every(Boolean) ? 'PASS' : 'FAIL'} repository guard: made ${guard[0]}, remote refused ${guard[1]}, unmarked refused ${guard[2]}`)
+    // A marker without a repository, alone and inside the made repository, where git would find the parent.
+    const outer = initDisposableRepo(join(repos, 'outer'))
+    for (const d of [join(repos, 'fake'), join(outer, 'sub')]) { mkdirSync(join(d, '.git'), { recursive: true }); writeFileSync(join(d, '.git', 'adoption-disposable'), 'x\n') }
+    // A remote with no URL value makes "git remote" exit 128 while the repository itself still opens.
+    initDisposableRepo(join(repos, 'badremote'))
+    appendFileSync(join(repos, 'badremote', '.git', 'config'), '[remote "x"]\n\turl\n')
+    const guard = [
+      ['made', disposableProblem(repo) === null], ['remote refused', /remotes/.test(disposableProblem(join(repos, 'remote')))],
+      ['unmarked refused', /no \.git/.test(disposableProblem(join(repos, 'plain')))], ['fake .git refused', /not the top/.test(disposableProblem(join(repos, 'fake')))],
+      ['fake .git in a repo refused', /not the top/.test(disposableProblem(join(outer, 'sub')))], ['failing git remote refused', /"git remote" failed/.test(disposableProblem(join(repos, 'badremote')))],
+    ]
+    // A refusal is one line on stderr, no stack trace, and a non-zero exit.
+    const cli = spawnSync(process.execPath, [fileURLToPath(import.meta.url), '--kandev', args.kandev, '--out-dir', join(repos, 'cli-out'), '--kandev-home', kandevHome, '--repo', join(repos, 'fake')], { encoding: 'utf8' })
+    guard.push(['refusal is one line', cli.status === 2 && cli.stderr.trim().split('\n').length === 1 && /not the top/.test(cli.stderr)])
+    ok &&= guard.every(([, g]) => g)
+    log(`${guard.every(([, g]) => g) ? 'PASS' : 'FAIL'} repository guard: ${guard.map(([w, g]) => `${w} ${g}`).join(', ')}`)
+    // onSignals exits with 128 plus the signal number.
+    const lib = new URL('./adoption-lib.mjs', import.meta.url).href
+    const sigs = ['SIGINT', 'SIGTERM', 'SIGHUP'].map((sig) => {
+      const r = spawnSync(process.execPath, ['--input-type=module', '--eval', `import { onSignals } from ${JSON.stringify(lib)}; onSignals(() => {}); setTimeout(() => {}, 5000); process.kill(process.pid, '${sig}')`], { encoding: 'utf8', timeout: 15000 })
+      return [sig, r.status, 128 + osConstants.signals[sig]]
+    })
+    const sigOk = sigs.every(([, got, want]) => got === want)
+    ok &&= sigOk
+    log(`${sigOk ? 'PASS' : 'FAIL'} signal exit codes: ${sigs.map(([s, got, want]) => `${s} ${got} (want ${want})`).join(', ')}`)
     const [r] = await runAll(args, { outDir: join(outDir, 'fake'), repo, home: kandevHome, directions: [['script', 'fake']], port, fakeFlags: `--reply-extra '${extraFile}'` })
     const s = r?.summary
     const pass = !!s && s.reply1Gate === 'ACCEPT' && s.reply2Gate === 'ACCEPT' && s.staleRejectedByGate && s.candidates.real.gate === 'ACCEPT'
@@ -337,5 +367,5 @@ async function main() {
 }
 
 if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  main().then((code) => { process.exitCode = code }).catch((e) => { console.error(e); process.exitCode = 2 })
+  main().then((code) => { process.exitCode = code }).catch((e) => { console.error(e instanceof RepoRefusal ? `adoption-row1: ${e.message}` : e); process.exitCode = 2 })
 }

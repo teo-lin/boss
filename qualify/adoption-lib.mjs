@@ -1,8 +1,8 @@
 // Adoption gate plumbing: Goose, Codex and the fake agent as recorded Kandev custom agents; replies matched by nonce, never by turn.
 
 import { spawnSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
-import { homedir } from 'node:os'
+import { chmodSync, existsSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { constants, homedir } from 'node:os'
 import { randomBytes } from 'node:crypto'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -68,8 +68,11 @@ Print one label per shelf. Not part of this test.
 
 const git = (repo, ...a) => spawnSync('git', ['-C', repo, ...a], { encoding: 'utf8', env: { ...process.env, GIT_AUTHOR_NAME: 'adoption', GIT_AUTHOR_EMAIL: 'adoption', GIT_COMMITTER_NAME: 'adoption', GIT_COMMITTER_EMAIL: 'adoption' } })
 
+// A refusal to touch a repository; the runners print its message as one line, without a stack.
+export class RepoRefusal extends Error {}
+
 export function initDisposableRepo(dir) {
-  if (existsSync(join(dir, '.git'))) throw new Error(`${dir} is already a git repository`)
+  if (existsSync(join(dir, '.git'))) throw new RepoRefusal(`${dir} is already a git repository`)
   mkdirSync(dir, { recursive: true })
   writeFileSync(join(dir, 'README.md'), '# Bookshelf\n\nA disposable repository for an agent hand-off test. The tickets are in `TICKETS.md`.\n')
   writeFileSync(join(dir, 'TICKETS.md'), TICKETS)
@@ -84,7 +87,12 @@ export function initDisposableRepo(dir) {
 
 export function disposableProblem(repo) {
   if (!existsSync(join(repo, '.git', MARKER))) return `${repo} has no .git/${MARKER}; make one with --init-repo`
-  const remotes = git(repo, 'remote').stdout?.trim()
+  // Git looks upward past an invalid .git, so the top level must be this folder itself.
+  const top = git(repo, 'rev-parse', '--show-toplevel')
+  if (top.status !== 0 || top.stdout.trim() !== realpathSync(repo)) return `${repo} is not the top of a git repository (${(top.stderr || top.stdout).trim().split('\n')[0] || 'no detail'}); refusing to run agents in it`
+  const rem = git(repo, 'remote')
+  if (rem.status !== 0) return `"git remote" failed in ${repo} (${rem.stderr.trim().split('\n')[0] || `exit ${rem.status}`}); refusing to run agents in it`
+  const remotes = rem.stdout.trim()
   if (remotes) return `${repo} has git remotes (${remotes.split('\n').join(', ')}); refusing to run agents in it`
   return null
 }
@@ -103,7 +111,7 @@ export function killTestChildren(pids) {
 
 // The handler exits, so kandev-lib's exit hook still stops Kandev.
 export function onSignals(cleanup) {
-  for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.once(sig, () => { try { cleanup() } finally { process.exit(130) } })
+  for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.once(sig, () => { try { cleanup() } finally { process.exit(128 + constants.signals[sig]) } })
 }
 
 // --- agents ------------------------------------------------------------------------
