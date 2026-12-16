@@ -9,6 +9,7 @@ import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirS
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { startedAt } from './acp.mjs'
 import { POLICY } from './gate.mjs'
 import { anchor, close, confirmAnchor, dispatch, load, logPath, merge, reap, record, reopen, start, status } from './service.mjs'
 
@@ -325,24 +326,75 @@ test('a dispatch never stops the worker of another dispatch that is still runnin
   assert.ok(alive(pid) && alive(child), 'the running dispatch keeps its worker')
   proc.kill('SIGKILL')
   await exited(proc)
-  assert.deepEqual(reap(ctx(p)), [pid]) // once its afox is gone, it is a leftover
+  assert.deepEqual(reap(ctx(p)).stopped, [pid]) // once its afox is gone, it is a leftover
   await until(() => !alive(pid) && !alive(child), 5_000, 'the worker and its child to stop')
 })
 
-test('reap stops a live recorded PID only if that process started by the recorded time, so a reused PID is spared', { skip: skip || (process.platform === 'win32' && 'POSIX only') }, async () => {
+// A worker file as dispatch writes it, signed with the gate key (as a forger with the key could too).
+const signed = (w) => ({ ...w, hash: createHmac('sha256', readFileSync(process.env.AFOX_GATE_KEY_FILE, 'utf8').trim()).update(JSON.stringify(w)).digest('hex') })
+const goneOwner = () => ({ pid: spawnSync(process.execPath, ['-e', '']).pid, started: 1000 })
+const sleeper = () => spawn('sleep', ['600'], { stdio: 'ignore', detached: true })
+
+test('reap stops a live recorded PID only if it has the recorded start value, so a reused PID is spared', { skip: skip || (process.platform === 'win32' && 'POSIX only') }, async () => {
   const p = project('reused')
   begin(p)
   const command = [process.execPath, '-e', 'setInterval(() => {}, 1000)']
   const proc = spawn(command[0], command.slice(1), { stdio: 'ignore', detached: true })
-  const gone = spawnSync(process.execPath, ['-e', '']).pid
+  const started = await until(() => startedAt(proc.pid), 5_000, 'the start value')
   const file = join(dirname(logPath(p.repo, p.ticket)), `${p.ticket}.worker-${proc.pid}.json`)
-  const put = (at) => writeFileSync(file, JSON.stringify({ pid: proc.pid, command, assignment: 'ASG-X', at: at.toISOString(), owner: { pid: gone, started: 1000 }, descendants: [] }))
-  put(new Date(Date.now() - 60_000)) // the record is older than the process now holding the PID
-  assert.deepEqual(reap(ctx(p)), [])
+  const put = (s) => writeFileSync(file, JSON.stringify(signed({ pid: proc.pid, started: s, command, assignment: 'ASG-X', at: new Date().toISOString(), owner: goneOwner(), descendants: [] })))
+  put(started - 1) // the recorded process started at another time: the PID now runs another one
+  assert.deepEqual(reap(ctx(p)).stopped, [])
   assert.ok(alive(proc.pid), 'a process that reuses the PID is not stopped')
-  put(new Date())
-  assert.deepEqual(reap(ctx(p)), [proc.pid])
+  put(started)
+  assert.deepEqual(reap(ctx(p)).stopped, [proc.pid])
   await exited(proc)
+})
+
+test('a forged worker file cannot make reap stop an unrelated process: unsigned or badly signed files are refused, and descendants need their command', { skip: skip || (process.platform === 'win32' && 'POSIX only') }, async () => {
+  const p = project('forged-worker')
+  begin(p)
+  const victim = sleeper()
+  const started = await until(() => startedAt(victim.pid), 5_000, 'the start value')
+  const dir = dirname(logPath(p.repo, p.ticket))
+  const forged = { pid: victim.pid, started, command: ['sleep', '600'], assignment: 'ASG-X', at: new Date().toISOString(), owner: goneOwner(), descendants: [{ pid: victim.pid, started, args: 'sleep 600' }] }
+  writeFileSync(join(dir, `${p.ticket}.worker-1.json`), JSON.stringify(forged))
+  writeFileSync(join(dir, `${p.ticket}.worker-2.json`), JSON.stringify({ ...forged, hash: createHmac('sha256', 'a guessed key').update(JSON.stringify(forged)).digest('hex') }))
+  const r = await dispatch({ ...ctx(p), agent: worker('unused'), timeoutMs: 10_000 })
+  assert.deepEqual(r.leftovers, [])
+  assert.deepEqual(r.refusedWorkerFiles.map((f) => f.reason).sort(), ['badly signed (forged, or another gate key)', 'unsigned'])
+  assert.ok(existsSync(join(dir, `${p.ticket}.worker-1.json.refused`)))
+  assert.ok(alive(victim.pid), 'the unrelated process still runs')
+
+  // Signed, but the descendant's recorded command is not what that PID runs.
+  const worker2 = sleeper()
+  await until(() => startedAt(worker2.pid), 5_000, 'the start value')
+  writeFileSync(join(dir, `${p.ticket}.worker-3.json`), JSON.stringify(signed({ pid: worker2.pid, started: startedAt(worker2.pid), command: ['sleep', '600'], assignment: 'ASG-X', at: new Date().toISOString(), owner: goneOwner(), descendants: [{ pid: victim.pid, started, args: 'something else' }] })))
+  assert.deepEqual(reap(ctx(p)).stopped, [worker2.pid])
+  assert.ok(alive(victim.pid), 'a descendant entry with another command is not stopped')
+  await exited(worker2)
+  victim.kill('SIGKILL')
+  await exited(victim)
+})
+
+test('a writer waiting on a live lock reads the holder\'s start time about once a second, not every 50 ms (POSIX ps)', { skip: skip || (process.platform !== 'darwin' && 'ps start times are read on macOS only') }, async () => {
+  const p = project('lock-wait')
+  begin(p)
+  const holder = sleeper()
+  const lockFile = `${logPath(p.repo, p.ticket)}.lock`
+  writeFileSync(lockFile, `${holder.pid} ${await until(() => startedAt(holder.pid), 5_000, 'the start value')}`)
+  const shim = join(root, 'ps-shim')
+  const calls = join(root, 'ps-calls')
+  mkdirSync(shim, { recursive: true })
+  writeFileSync(join(shim, 'ps'), `#!/bin/sh\necho "$*" >> "${calls}"\nexec /bin/ps "$@"\n`, { mode: 0o755 })
+  const writer = spawn(process.execPath, [SERVICE, 'unblock', '--repo', p.repo, '--ticket', p.ticket, '--bd-arg', '--sandbox'], { env: { ...process.env, PATH: `${shim}:${process.env.PATH}` }, stdio: 'ignore' })
+  await pause(3_000)
+  rmSync(lockFile) // the holder lets go
+  await exited(writer)
+  const reads = readFileSync(calls, 'utf8').split('\n').filter((l) => l.includes('lstart')).length
+  assert.ok(reads <= 6, `${reads} start-time reads in about 3 s`)
+  holder.kill('SIGKILL')
+  await exited(holder)
 })
 
 test('if the worker PID file cannot be written, the worker is stopped and dispatch fails (POSIX)', { skip: skip || (process.platform === 'win32' && 'POSIX permissions') }, async () => {

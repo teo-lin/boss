@@ -166,6 +166,7 @@ function lock(file) {
   const unlock = () => { try { if (readFileSync(path, 'utf8') === mine) unlinkSync(path) } catch {} }
   let holder = { pid: null }
   let text
+  let checked = null
   for (let i = 0; i < 600; i++) {
     try {
       const fd = openSync(path, 'wx')
@@ -177,7 +178,9 @@ function lock(file) {
     }
     try { text = readFileSync(path, 'utf8') } catch { continue }
     holder = holderOf(text)
-    if (holder.pid && !running(holder.pid, holder.started) && takeOver(path, text, mine)) return { unlock, takenFrom: holder }
+    // A start-time read starts ps or PowerShell: once per holder and second, while alive() is a cheap signal.
+    if (holder.pid && (checked?.text !== text || Date.now() - checked.at >= 1_000)) checked = { text, at: Date.now(), live: running(holder.pid, holder.started) }
+    if (holder.pid && !(checked.live && alive(holder.pid)) && takeOver(path, text, mine)) return { unlock, takenFrom: holder }
     sleep(50)
   }
   if (text !== undefined && existsSync(takeoverMarker(path, text))) throw new Error(`the gate log lock is held by process ${holder.pid}, which is gone, and a writer died while taking it over; remove ${path} and ${takeoverMarker(path, text)}`)
@@ -343,58 +346,71 @@ function normalise(repo, report) {
 // --- workers left by a crashed afox ----------------------------------------------
 const workerFile = (ctx, pid) => join(dirname(logPath(ctx.repo, ctx.ticket)), `${ctx.ticket}.worker-${pid}.json`)
 
+// command is the worker's argv, or a descendant's args as ps printed them.
 function runs(pid, command) {
   if (process.platform === 'win32') {
+    if (!Array.isArray(command)) return false
     const image = `"${basename(command[0]).toLowerCase().replace(/\.exe$/, '')}.exe"`
     return run('tasklist', ['/FI', `PID eq ${pid}`, '/FO', 'CSV', '/NH']).out.toLowerCase().includes(image)
   }
-  return run('ps', ['-ww', '-o', 'args=', '-p', String(pid)]).out === command.join(' ')
+  return run('ps', ['-ww', '-o', 'args=', '-p', String(pid)]).out === (Array.isArray(command) ? command.join(' ') : command)
 }
 
+// Signed with the gate key, so a forged file cannot name a process for reap to kill.
 function writeWorker(file, w) {
   const tmp = `${file}.tmp`
-  writeFileSync(tmp, JSON.stringify(w))
+  writeFileSync(tmp, JSON.stringify({ ...w, hash: mac(JSON.stringify(w)) }))
   renameSync(tmp, file) // reap never reads half a file
 }
 
-// A live PID is stopped only if it started by the recorded time (no reused PID) and, for the worker, runs the recorded command; a dead leader's POSIX group can only hold its own orphans.
-function stopIfOurs(pid, startedBy, command) {
-  if (!pid || !Number.isFinite(startedBy)) return false
-  if (!alive(pid)) { if (process.platform !== 'win32') stopTree(pid); return process.platform !== 'win32' }
-  const started = startedAt(pid)
-  if (started == null || started > startedBy) return false
-  if (command && !runs(pid, command)) return false
+function readWorker(path) {
+  let w
+  try { w = JSON.parse(readFileSync(path, 'utf8')) } catch { return { reason: 'unreadable' } }
+  const { hash, ...rest } = w ?? {}
+  if (typeof hash !== 'string') return { reason: 'unsigned' }
+  return hash === mac(JSON.stringify(rest)) ? { w: rest } : { reason: 'badly signed (forged, or another gate key)' }
+}
+
+// The same process: alive, with the recorded start value and command.
+const same = (pid, started, command) => Boolean(pid) && started != null && alive(pid) && startedAt(pid) === started && runs(pid, command)
+
+// A dead leader's POSIX group can only hold its own orphans.
+function stopIfOurs(pid, started, command) {
+  if (!pid || started == null) return false
+  if (!alive(pid)) { if (process.platform !== 'win32') stopTree(pid); return false }
+  if (!same(pid, started, command)) return false
   stopProcess(pid)
   return true
 }
 
-// Workers whose afox is gone: the worker, then the descendants it had at the last check, each start-time checked.
+// Workers whose afox is gone: the worker, then its recorded descendants. An unsigned or badly signed file is set aside, and nothing it names is stopped.
 export function reap(ctx) {
   const dir = dirname(logPath(ctx.repo, ctx.ticket))
   const prefix = `${ctx.ticket}.worker-`
   const stopped = []
-  if (!existsSync(dir)) return stopped
+  const refused = []
+  if (!existsSync(dir)) return { stopped, refused }
   for (const name of readdirSync(dir).filter((n) => n.startsWith(prefix) && n.endsWith('.json'))) {
     const path = join(dir, name)
-    let w
-    try { w = JSON.parse(readFileSync(path, 'utf8')) } catch { w = null }
-    if (w?.owner?.pid && running(w.owner.pid, w.owner.started)) continue // its dispatch is still running
-    if (stopIfOurs(w?.pid, Date.parse(w?.at), w?.command)) stopped.push(w.pid)
-    for (const d of w?.descendants ?? []) { const live = alive(d.pid); if (stopIfOurs(d.pid, d.started) && live) stopped.push(d.pid) }
+    const { w, reason } = readWorker(path)
+    if (!w) { renameSync(path, `${path}.refused`); refused.push({ file: `${path}.refused`, reason }); continue }
+    if (w.owner?.pid && running(w.owner.pid, w.owner.started)) continue // its dispatch is still running
+    if (stopIfOurs(w.pid, w.started, w.command)) stopped.push(w.pid)
+    for (const d of w.descendants ?? []) if (stopIfOurs(d.pid, d.started, d.args)) stopped.push(d.pid)
     unlinkSync(path)
   }
-  return stopped
+  return { stopped, refused }
 }
 
 // Descendants that left the worker's process group (setsid) escape its group kill; recorded ones are stopped by PID.
 function watchDescendants(w, save) {
-  const known = new Set(w.descendants.map((d) => `${d.pid}@${d.started}`))
+  const known = new Set(w.descendants.map((d) => `${d.pid}@${d.started}@${d.args}`))
   const check = () => {
-    const pids = descendants(w.pid).filter((d) => d.group !== w.pid).map((d) => d.pid)
-    const times = startTimes(pids)
-    const add = pids.filter((pid) => times.has(pid) && !known.has(`${pid}@${times.get(pid)}`)).map((pid) => ({ pid, started: times.get(pid) }))
+    const found = descendants(w.pid).filter((d) => d.group !== w.pid)
+    const times = startTimes(found.map((d) => d.pid))
+    const add = found.filter((d) => times.has(d.pid) && !known.has(`${d.pid}@${times.get(d.pid)}@${d.args}`)).map((d) => ({ pid: d.pid, started: times.get(d.pid), args: d.args }))
     if (!add.length) return
-    for (const d of add) known.add(`${d.pid}@${d.started}`)
+    for (const d of add) known.add(`${d.pid}@${d.started}@${d.args}`)
     w.descendants.push(...add)
     try { save() } catch {}
   }
@@ -407,12 +423,13 @@ const DESCENDANT_CHECK_MS = 1_000
 // Only a lost worker, or one whose replies were rejected rejectLimit times, gets a successor (and counts toward the retry limit).
 export async function dispatch({ repo, ticket, bdArgs = [], agent, timeoutMs, killGraceMs }) {
   const ctx = { repo, ticket, bdArgs }
-  const leftovers = reap(ctx)
+  const { stopped: leftovers, refused } = reap(ctx)
+  const reaped = { leftovers, ...(refused.length ? { refusedWorkerFiles: refused } : {}) }
   let { records, state } = load(ctx)
   if (lastClose(records)?.intent === true) { withLog(ctx, () => {}); ({ records, state } = load(ctx)) } // re-opens a gate an interrupted close resolved
   const need = needs(state)
-  if (!need) return { outcome: 'closed', decision: state.decision, leftovers }
-  if (need.blocked) return { outcome: 'blocked', reason: need.blocked, leftovers }
+  if (!need) return { outcome: 'closed', decision: state.decision, ...reaped }
+  if (need.blocked) return { outcome: 'blocked', reason: need.blocked, ...reaped }
   const waiting = need.waitingOn[0]
   const spent = waiting && (lostBefore(records, waiting) || rejections(records, waiting) >= (state.policy.rejectLimit ?? Infinity))
   let s = state
@@ -435,8 +452,10 @@ export async function dispatch({ repo, ticket, bdArgs = [], agent, timeoutMs, ki
   let w = null
   const onSpawn = (pid) => {
     const file = workerFile(ctx, pid)
-    w = { pid, command: agent, assignment: a.id, at: new Date().toISOString(), owner: self(), descendants: [] }
-    try { writeWorker(file, w) } catch (e) { stopTree(pid); throw e }
+    try {
+      w = { pid, started: startedAt(pid), command: agent, assignment: a.id, at: new Date().toISOString(), owner: self(), descendants: [] }
+      writeWorker(file, w)
+    } catch (e) { stopTree(pid); throw e }
     pidFile = file
     watch = watchDescendants(w, () => writeWorker(file, w))
   }
@@ -445,17 +464,17 @@ export async function dispatch({ repo, ticket, bdArgs = [], agent, timeoutMs, ki
     reply = await askOnce({ command: agent, cwd: repo, prompt: brief(s, a), timeoutMs, killGraceMs, onSpawn, beforeStop: () => watch?.check() })
   } finally {
     watch?.stop()
-    for (const d of w?.descendants ?? []) if (alive(d.pid) && startedAt(d.pid) === d.started) stopProcess(d.pid) // no worker outlives a call, detached children included
+    for (const d of w?.descendants ?? []) if (same(d.pid, d.started, d.args)) stopProcess(d.pid) // no worker outlives a call, detached children included
     if (pidFile) unlinkSync(pidFile)
   }
   if (reply.lost) {
     withLog(ctx, ({ append }) => append({ kind: 'action', action: 'dispatch', ok: false, lost: true, assignment: a.id, reason: reply.lost }))
-    return { outcome: 'lost', assignment: a.id, reason: reply.lost, leftovers }
+    return { outcome: 'lost', assignment: a.id, reason: reply.lost, ...reaped }
   }
   let report = { ...parseReply(reply.text, s), delivery: a.id }
   if (['develop', 'dispose'].includes(a.stage)) report = normalise(repo, report)
   const res = record(ctx, report)
-  return { outcome: res.ok ? 'applied' : 'rejected', assignment: a.id, reason: res.reason, phase: res.state.phase, leftovers }
+  return { outcome: res.ok ? 'applied' : 'rejected', assignment: a.id, reason: res.reason, phase: res.state.phase, ...reaped }
 }
 
 function closeReason(s) {
