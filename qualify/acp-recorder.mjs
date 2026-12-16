@@ -1,12 +1,12 @@
 #!/usr/bin/env node
-// Usage: acp-recorder.mjs <agent executable> <log folder> [agent args...]; logs each ACP line as fake-acp-agent.mjs --log does.
+// Usage: acp-recorder.mjs <agent executable> <log folder> [agent args...]; logs each ACP line as fake-acp-agent.mjs --log does. ACP_RECORD=1 records an agent started without an "acp" argument.
 
 import { spawn } from 'node:child_process'
 import { appendFileSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 
 const [real, logDir, ...args] = process.argv.slice(2)
-const record = args.includes('acp') && !args.includes('--help')
+const record = (process.env.ACP_RECORD === '1' || args.includes('acp')) && !args.includes('--help') && !args.includes('--version')
 
 if (!record) {
   const child = spawn(real, args, { stdio: 'inherit' })

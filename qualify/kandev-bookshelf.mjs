@@ -28,17 +28,18 @@ const CONTENT = new Set(['agent_message_chunk', 'agent_thought_chunk', 'tool_cal
 const GOOSE_MARKER = 'run goose as an acp agent'
 
 // --- Ollama recorder: forwards everything, logs size and token counts per request ---
-function startOllamaRecorder(dir, { upHost, upPort, proxyPort }) {
+export function startOllamaRecorder(dir, { upHost, upPort, proxyPort, numCtx = null }) {
   mkdirSync(join(dir, 'ollama-bodies'), { recursive: true })
   let reqNo = 0
   const server = createServer((req, res) => {
     const chunks = []
     req.on('data', (c) => chunks.push(c))
     req.on('end', () => {
-      const body = Buffer.concat(chunks)
+      let body = Buffer.concat(chunks)
       const n = ++reqNo, t0 = Date.now()
       let parsed = null
       try { parsed = JSON.parse(body.toString('utf8')) } catch {}
+      if (parsed?.model && numCtx) { parsed.options = { ...parsed.options, num_ctx: numCtx }; body = Buffer.from(JSON.stringify(parsed)) }
       if (parsed) writeFileSync(join(dir, 'ollama-bodies', `${String(n).padStart(4, '0')}.json`), JSON.stringify(parsed, null, 1))
       let tail = '', status = null, logged = false
       const record = (extra) => {
@@ -55,7 +56,8 @@ function startOllamaRecorder(dir, { upHost, upPort, proxyPort }) {
           ...extra,
         }) + '\n')
       }
-      const up = request({ host: upHost, port: upPort, method: req.method, path: req.url, headers: { ...req.headers, host: `${upHost}:${upPort}` } }, (r) => {
+      const { 'transfer-encoding': _te, ...headers } = req.headers
+      const up = request({ host: upHost, port: upPort, method: req.method, path: req.url, headers: { ...headers, host: `${upHost}:${upPort}`, 'content-length': body.length } }, (r) => {
         status = r.statusCode
         res.writeHead(r.statusCode, r.headers)
         r.on('data', (d) => { res.write(d); tail = (tail + d.toString('utf8')).slice(-4000) })
@@ -78,7 +80,7 @@ function startOllamaRecorder(dir, { upHost, upPort, proxyPort }) {
 }
 
 // --- wire analysis -----------------------------------------------------------------
-function wireEvents(dir) {
+export function wireEvents(dir) {
   if (!existsSync(dir)) return []
   return readdirSync(dir).filter((f) => f.startsWith('agent-')).flatMap((f) => readAgentLog(join(dir, f)).map((e) => ({ ...e, file: f })))
     .sort((a, b) => a.t - b.t)
@@ -168,7 +170,7 @@ export function judge(events, { since, until = Infinity, nonce, expectedLine = n
   }
 }
 
-function gooseDb(home) {
+export function gooseDb(home) {
   const out = {}
   try {
     const found = spawnSync('/usr/bin/find', [join(home, 'goose'), '-name', '*.db'], { encoding: 'utf8' }).stdout?.split('\n').filter(Boolean) || []

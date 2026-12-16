@@ -30,9 +30,11 @@
 //     --exit-after-accept   exit as soon as a prompt arrives (disconnect after acceptance)
 //     --child-job           start a detached child process per prompt and leave it running
 //     --log <file>          append every message in and out, for debugging
+//     --reply-extra <file>  JSON object { "<regex>": "<text>" }: the first regex that matches
+//                           the prompt appends its text after the nonce line
 //
-// A prompt containing NONCE-xxxx (and optionally ASG-xxxx) gets a one-line reply with
-// those tokens, like a well-behaved worker. Anything else gets a long tagged reply.
+// A prompt containing NONCE-xxxx (and optionally ASG-xxxx, T-n and REV-hash) gets a
+// one-line reply with those tokens, like a well-behaved worker. Anything else gets a long tagged reply.
 
 import { spawn } from 'node:child_process'
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
@@ -59,6 +61,7 @@ const cfg = {
   exitAfterAccept: flag('exit-after-accept'),
   childJob: flag('child-job'),
   log: opt('log', null),
+  replyExtra: opt('reply-extra', null) ? Object.entries(JSON.parse(readFileSync(opt('reply-extra'), 'utf8'))) : [],
 }
 const TAILS = ['none', 'before-cancel-response', 'after-cancel-response', 'next-prompt']
 if (!TAILS.includes(cfg.tail) || !['message', 'tool'].includes(cfg.tailKind)) {
@@ -186,8 +189,9 @@ async function handlePrompt(id, { sessionId, prompt }) {
   const answerTo = cfg.staleAnswer && s.cancelled ? s.cancelled : { seq: turn.seq, text }
   const nonce = answerTo.text.match(/NONCE-[A-Z0-9]+/)
   if (nonce && !turn.cancelled) {
-    const asg = answerTo.text.match(/ASG-[A-Z0-9]+/)
-    const piece = `[p${turn.seq}] ${nonce[0]}${asg ? ' ' + asg[0] : ''}`
+    const tokens = [/ASG-[A-Z0-9]+/, /\bT-\d+\b/, /\bREV-[0-9a-f]+\b/].map((re) => answerTo.text.match(re)?.[0]).filter(Boolean)
+    const extra = cfg.replyExtra.find(([re]) => new RegExp(re).test(answerTo.text))?.[1]
+    const piece = `[p${turn.seq}] ${[nonce[0], ...tokens].join(' ')}${extra ? `\n${extra}` : ''}`
     say(sessionId, piece)
     reply += piece
   } else if (!turn.cancelled) {
