@@ -1,0 +1,26 @@
+PLAN.md
+  s_f58c0d0d350d46::t_81ce562cd4431d 1708,1711-1712
+gate/acp.test.mjs
+  s_f58c0d0d350d46::t_4a00723297d17b 71
+  s_f58c0d0d350d46::t_357b06de315bae 5
+  s_f58c0d0d350d46::t_b7d2c15b8b4dd4 18-70,72-92
+gate/acp.mjs
+  s_f58c0d0d350d46::t_e5c5e61ba2ffb2 12
+  s_f58c0d0d350d46::t_bc57669728f9b5 8-9,11,13-60,62-70
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "d70d89232c7680c60050420715af0d3490a4f365",
+  "prompts": {},
+  "sessions": {
+    "s_f58c0d0d350d46": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "b586cf46-75de-4fd7-a017-c2ba9e0fa67e",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "teolin <85103697+teo-lin@users.noreply.github.com>"
+    }
+  }
+}
