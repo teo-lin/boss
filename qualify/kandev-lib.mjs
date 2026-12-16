@@ -63,20 +63,21 @@ function findOnPath(name) {
 }
 
 // Pass the home of an earlier instance to restart Kandev on the same data.
-export async function startKandev({ kandev, port, home: reuse = null, extraPath = [], env: extraEnv = {} }) {
+export async function startKandev({ kandev, port, home: reuse = null, extraPath = [], env: extraEnv = {}, isolateHome = false }) {
   // Kandev splits agent commands on spaces and refuses a home under a symlink (macOS /var).
   const home = reuse || mkdtempSync(join(realpathSync(tmpdir()), 'kq-')).replaceAll('\\', '/')
   if (/\s/.test(home + AGENT)) throw new Error(`paths must not contain spaces: ${home} ${AGENT}`)
   const socket = `${home}/supervisor/control.sock`
-  if (!WIN && socket.length > 103) throw new Error(`Kandev's socket path is ${socket.length} characters, over the unix limit of 103: ${socket}; use a shorter home`)
+  // AF_UNIX allows 103 characters on macOS and 107 on Linux and Windows, so 103 is safe on all three.
+  if (socket.length > 103) throw new Error(`Kandev's socket path is ${socket.length} characters, over the limit of 103: ${socket}; use a shorter home`)
   mkdirSync(`${home}/agents`, { recursive: true })
 
   const env = {}
   for (const [k, v] of Object.entries(process.env)) if (k.toUpperCase() !== 'PATH') env[k] = v
   const sys = WIN ? [join(process.env.SystemRoot || 'C:/Windows', 'System32'), process.env.SystemRoot || 'C:/Windows'] : ['/usr/bin', '/bin']
   env.PATH = [...extraPath, dirname(process.execPath), findOnPath('git'), ...sys].filter(Boolean).join(delimiter)
-  // Kandev's agent discovery also probes folders under HOME, such as ~/.local/bin.
-  if (!WIN) { env.HOME = `${home}/user-home`; mkdirSync(env.HOME, { recursive: true }) }
+  // Kandev's agent discovery also probes folders under HOME, such as ~/.local/bin; git then has no global identity.
+  if (isolateHome && !WIN) { env.HOME = `${home}/user-home`; mkdirSync(env.HOME, { recursive: true }) }
   Object.assign(env, { KANDEV_HOME_DIR: home, OLLAMA_HOST: '127.0.0.1:9', GOOSE_PATH_ROOT: `${home}/goose` }, extraEnv)
 
   const logFile = `${home}/kandev.log`

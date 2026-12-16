@@ -2,7 +2,8 @@
 // Bookshelf runs (b) and (c) through Kandev: does the agent send content after a cancelled turn? macOS/Linux only.
 
 import { spawnSync } from 'node:child_process'
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { createServer, request } from 'node:http'
 import { randomBytes } from 'node:crypto'
 import { dirname, join } from 'node:path'
@@ -70,7 +71,10 @@ function startOllamaRecorder(dir, { upHost, upPort, proxyPort }) {
       up.end(body)
     })
   })
-  return new Promise((resolve) => server.listen(proxyPort, '127.0.0.1', () => resolve(server)))
+  return new Promise((resolve, reject) => {
+    server.once('error', (e) => reject(new Error(`Ollama recorder cannot listen on 127.0.0.1:${proxyPort} (${e.code || e.message}); pass a free --proxy-port`)))
+    server.listen(proxyPort, '127.0.0.1', () => resolve(server))
+  })
 }
 
 // --- wire analysis -----------------------------------------------------------------
@@ -95,9 +99,9 @@ function progressSince(events, since) {
   return { thought, answer, tool, toolAt, ended }
 }
 
-// Verdict from the wire alone: INVALID, LATE OUTPUT SEEN or NOT SEEN.
+// Verdict from the wire alone: INVALID, LATE OUTPUT SEEN, SUSPECT (P2's reply is not the exact line) or NOT SEEN.
 export function judge(events, { since, until = Infinity, nonce, expectedLine = null, kandevT2 = null }) {
-  const ev = events.filter((e) => e.t >= since && e.t < until)
+  const ev = events.filter((e) => e.t >= since && e.t < until).map((e) => (e.dir?.endsWith('-partial') ? { ...e, dir: e.dir.slice(0, -'-partial'.length) } : e))
   const isPrompt = (e) => e.dir === 'in' && e.msg?.method === 'session/prompt'
   const p1 = ev.find(isPrompt)
   const p2 = ev.find((e) => isPrompt(e) && JSON.stringify(e.msg.params).includes(nonce))
@@ -114,7 +118,7 @@ export function judge(events, { since, until = Infinity, nonce, expectedLine = n
   else if (!p2) invalid = 'P2 never reached the agent'
 
   // Everything the agent sent after its reply to P1, outside session/load history replays.
-  const p1ToolIds = new Set(), late = [], otherAfterCancel = new Map(), p2Text = []
+  const p1ToolIds = new Set(), late = [], otherAfterCancel = new Map(), p2Text = [], p2Content = []
   const loads = new Map()
   for (const e of ev) {
     const m = e.msg || {}
@@ -133,10 +137,15 @@ export function judge(events, { since, until = Infinity, nonce, expectedLine = n
       : (m.params?.sessionId === p1.msg.params?.sessionId && m.params.sessionId !== p2.msg.params?.sessionId) ? 'sent on P1\'s session after P2 started elsewhere'
       : null
     if (why) late.push({ ...item, why })
-    else if (u.sessionUpdate === 'agent_message_chunk') p2Text.push(updText(u))
+    else {
+      p2Content.push(item)
+      if (u.sessionUpdate === 'agent_message_chunk') p2Text.push(updText(u))
+    }
   }
 
   const reply = p2Text.join('').trim()
+  // The fake agent prefixes its answer with its prompt tag, "[p2] ".
+  const exact = expectedLine ? reply.replace(/^\[p\d+\]\s*/, '') === expectedLine : null
   // Kandev's own record, for information: does P2's turn hold anything the agent sent before P2?
   let kandevP2TurnHasEarlierContent = null
   if (kandevT2 && p2) {
@@ -147,13 +156,14 @@ export function judge(events, { since, until = Infinity, nonce, expectedLine = n
     })
   }
   return {
-    verdict: invalid ? 'INVALID' : late.length ? 'LATE OUTPUT SEEN' : 'NOT SEEN',
+    verdict: invalid ? 'INVALID' : late.length ? 'LATE OUTPUT SEEN' : exact === false ? 'SUSPECT' : 'NOT SEEN',
     invalidReason: invalid,
     p1At: iso(p1?.t), cancelAt: iso(cancel?.t), p1ReplyAt: iso(p1Reply?.t), p1Outcome, p2At: iso(p2?.t),
     lateContent: late,
     nonContentUpdatesAfterCancel: Object.fromEntries(otherAfterCancel),
-    p2Reply: reply.slice(0, 300),
-    p2ReplyIsExactLine: expectedLine ? reply === expectedLine : null,
+    p2Reply: reply.slice(0, 2000),
+    p2ReplyIsExactLine: exact,
+    p2WindowContent: exact === false ? p2Content : undefined,
     kandevP2TurnHasEarlierContent,
   }
 }
@@ -253,24 +263,25 @@ async function rep(k, ctx, run, cancelMode, n) {
 }
 
 // --- one Kandev instance, several repetitions -------------------------------------------
-async function runAll(args, { outDir: rawOut, plan, fake = null, port }) {
+async function runAll(args, { outDir: rawOut, plan, fake = null, port, tempHome = false }) {
   mkdirSync(rawOut, { recursive: true })
   const outDir = realpathSync(rawOut)
   if (/\s/.test(outDir + HERE)) throw new Error('paths must not contain spaces')
-  const home = join(outDir, 'kandev-home'), wireDir = join(outDir, 'wire'), shimDir = join(outDir, 'shim')
-  for (const d of [home, wireDir, shimDir]) mkdirSync(d, { recursive: true })
+  const home = tempHome ? mkdtempSync(join(realpathSync(tmpdir()), 'kb-')) : join(outDir, 'kandev-home')
+  const wireDir = join(outDir, 'wire'), shimDir = join(outDir, 'shim')
+  for (const d of [home, join(home, 'user-home'), wireDir, shimDir]) mkdirSync(d, { recursive: true })
   const model = args.opt('model', 'qwen3.5:9b')
   const goose = args.opt('goose', '/opt/homebrew/bin/goose')
   const [upHost, upPort] = args.opt('ollama', '127.0.0.1:11434').split(':')
   const proxyPort = Number(args.opt('proxy-port', 11501))
 
-  if (!fake) {
-    const help = spawnSync(goose, ['acp', '--help'], { encoding: 'utf8', timeout: 5000 })
-    if (!String(help.stdout).toLowerCase().includes(GOOSE_MARKER)) throw new Error(`"${goose} acp --help" did not print "${GOOSE_MARKER}" within 5 s (${help.error?.message || help.status}); Kandev would list goose-acp as not installed`)
-  }
   const gooseEnv = fake ? {} : {
     GOOSE_PATH_ROOT: join(home, 'goose'), GOOSE_PROVIDER: 'ollama', GOOSE_MODEL: model,
     OLLAMA_HOST: `http://127.0.0.1:${proxyPort}`, GOOSE_MODE: 'auto', GOOSE_DISABLE_KEYRING: '1', GOOSE_TELEMETRY_ENABLED: 'false',
+  }
+  if (!fake) {
+    const help = spawnSync(goose, ['acp', '--help'], { encoding: 'utf8', timeout: 5000, env: { ...process.env, ...gooseEnv, HOME: join(home, 'user-home') } })
+    if (!String(help.stdout).toLowerCase().includes(GOOSE_MARKER)) throw new Error(`"${goose} acp --help" did not print "${GOOSE_MARKER}" within 5 s (${help.error?.message || help.status}); Kandev would list goose-acp as not installed`)
   }
   const exports = Object.entries(gooseEnv).map(([k, v]) => `export ${k}='${v}'\n`).join('')
   // Kandev's detection runs "goose acp --help" with a 5 s limit, so answer it without the recorder.
@@ -283,7 +294,7 @@ async function runAll(args, { outDir: rawOut, plan, fake = null, port }) {
   const results = []
   let k = null
   try {
-    k = await startKandev({ ...args, port, home, extraPath: [shimDir], env: { ...gooseEnv, KANDEV_SERVER_HOST: '127.0.0.1' } })
+    k = await startKandev({ ...args, port, home, isolateHome: true, extraPath: [shimDir], env: { ...gooseEnv, KANDEV_SERVER_HOST: '127.0.0.1' } })
     log(`kandev ${k.version}, home ${home}`)
     // Discovery finishes after startup; a slow "goose acp --help" shows up late or not at all.
     const g = await waitFor('Kandev to list goose-acp', async () => {
@@ -305,7 +316,7 @@ async function runAll(args, { outDir: rawOut, plan, fake = null, port }) {
   } finally {
     writeFileSync(join(outDir, 'summary.json'), JSON.stringify({ kandev: k?.version, model: fake ? `fake ${fake}` : model, when: new Date().toISOString(), results }, null, 2))
     if (!fake) writeFileSync(join(outDir, 'goose-db.json'), JSON.stringify(gooseDb(home), null, 1))
-    if (k) await k.close({ keep: true })
+    if (k) await k.close({ keep: !tempHome })
     proxy?.close()
   }
   return results
@@ -325,11 +336,12 @@ async function main() {
     const cases = [
       ['late1', '--chunks 60 --chunk-ms 150 --tail after-cancel-response', 'LATE OUTPUT SEEN'],
       ['late2', '--chunks 60 --chunk-ms 150 --tail next-prompt', 'LATE OUTPUT SEEN'],
+      ['stale', '--chunks 60 --chunk-ms 150 --stale-answer', 'SUSPECT'],
       ['clean', '--chunks 60 --chunk-ms 150 --tail none', 'NOT SEEN'],
     ]
     let ok = true
     for (const [name, flags, expected] of cases) {
-      const [r] = await runAll(args, { outDir: join(outDir, name), plan: [['b', 'answer']], fake: flags, port })
+      const [r] = await runAll(args, { outDir: join(outDir, name), plan: [['b', 'answer']], fake: flags, port, tempHome: true })
       const pass = r?.verdict === expected
       ok &&= pass
       log(`${pass ? 'PASS' : 'FAIL'} self-test ${name}: expected ${expected}, got ${r?.verdict}${r?.lateContent?.length ? ` (${r.lateContent.length} late items)` : ''}`)
@@ -344,4 +356,6 @@ async function main() {
   return 0
 }
 
-main().then((code) => { process.exitCode = code }).catch((e) => { console.error(e); process.exitCode = 2 })
+if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().then((code) => { process.exitCode = code }).catch((e) => { console.error(e); process.exitCode = 2 })
+}
