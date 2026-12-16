@@ -4,7 +4,7 @@ import { test, beforeEach, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -291,4 +291,35 @@ test('an INT that only reaches roles.mjs exits 130 without blaming roles.mjs', {
   assert.match(text, /exit 130/)
   assert.doesNotMatch(text, /produced no roles/)
   assert.equal(owned().length, 0)
+})
+
+test('setup stops with a clear message when zsh, or its flock support, is missing, on macOS and Linux', { skip: !hasTmux }, () => {
+  const farm = join(dir, 'farm')
+  const stubs = join(dir, 'setupstubs')
+  for (const d of [farm, stubs, join(stubs, 'linux')]) mkdirSync(d, { recursive: true })
+  // Every tool from /bin and /usr/bin but zsh, so "zsh absent" holds wherever this runs.
+  const linked = new Set(readdirSync(farm))
+  const link = (target, name) => { if (!linked.has(name)) { symlinkSync(target, join(farm, name)); linked.add(name) } }
+  for (const d of ['/bin', '/usr/bin']) {
+    for (const f of readdirSync(d)) if (!f.startsWith('zsh')) link(join(d, f), f)
+  }
+  for (const t of ['tmux', 'node']) link(spawnSync('sh', ['-c', `command -v ${t}`], { encoding: 'utf8' }).stdout.trim(), t)
+  writeFileSync(join(stubs, 'zsh'), '#!/bin/sh\n[ "$1" = --version ] && { echo "zsh 5.0 (stub)"; exit 0; }\nexit 1\n')
+  writeFileSync(join(stubs, 'linux', 'uname'), '#!/bin/sh\necho Linux\n')
+  chmodSync(join(stubs, 'zsh'), 0o755)
+  chmodSync(join(stubs, 'linux', 'uname'), 0o755)
+  const realZsh = dirname(spawnSync('sh', ['-c', 'command -v zsh'], { encoding: 'utf8' }).stdout.trim())
+  const setup = (path) => spawnSync('/bin/sh', [join(dirname(FLEET), 'setup.sh'), '--minimal'],
+    { env: { HOME: join(dir, 'home'), SHELL: '/bin/sh', PATH: path }, encoding: 'utf8' })
+  for (const os of ['', `${join(stubs, 'linux')}:`]) {
+    const absent = setup(`${os}${farm}`)
+    assert.equal(absent.status, 1, os + absent.stdout + absent.stderr)
+    assert.match(absent.stderr, /zsh is missing/)
+    const noFlock = setup(`${os}${stubs}:${farm}`)
+    assert.equal(noFlock.status, 1, os + noFlock.stdout + noFlock.stderr)
+    assert.match(noFlock.stderr, /no zsh\/system module with flock support/)
+    const ok = setup(`${os}${farm}:${realZsh}`)
+    assert.equal(ok.status, 0, os + ok.stdout + ok.stderr)
+    assert.match(ok.stdout, /zsh {3}\d/)
+  }
 })
