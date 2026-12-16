@@ -1,0 +1,58 @@
+qualify/adoption-row3.mjs
+  s_f58c0d0d350d46::t_708dbd91a0cffe 175
+  s_f58c0d0d350d46::t_2d62ea5e7ca7d9 275-276
+  s_f58c0d0d350d46::t_a9ab7e62f7d467 287-288
+  s_f58c0d0d350d46::t_840625fc6e5a0d 349
+  s_f58c0d0d350d46::t_3bb3c7014a3c60 369
+  s_f58c0d0d350d46::t_d92d1f87e4f061 219-233
+  s_f58c0d0d350d46::t_3235c6c673b310 66,73,77,80-94
+  s_f58c0d0d350d46::t_c5fc63df754f6a 11
+  s_f58c0d0d350d46::t_e93608709bbf2e 1-4,6-10,12-14,16,18-65,67-70,72,74-76,78-79,95-107,109-133,136-139,141-151,153-155,157-174,176-181,184-218,234-242,246-252,254-256,259-263,265-274,277-280,283-286,289-328,330-337,340,343,345-348,350-368,370-386
+  s_f58c0d0d350d46::t_df33108d861fc2 17,342
+  s_f58c0d0d350d46::t_0e832415b7d71e 243-245
+  s_f58c0d0d350d46::t_776f32a475042a 329
+  s_f58c0d0d350d46::t_4562b5bc0e7d76 182-183
+  s_f58c0d0d350d46::t_26209d3de1b508 71
+  s_f58c0d0d350d46::t_14054305c2e89c 281-282
+  s_f58c0d0d350d46::t_dcb96ce2ca086a 134-135
+  s_f58c0d0d350d46::t_5a95122ecaeb38 253,257-258
+  s_f58c0d0d350d46::t_bf4351634d3a13 15,338-339,341,344
+  s_f58c0d0d350d46::t_b588655733ca3c 140
+  s_f58c0d0d350d46::t_f2b555ce61545b 5
+  s_f58c0d0d350d46::t_c0d0216ac14e54 108
+  s_f58c0d0d350d46::t_c2c032db25b12b 152,156
+  s_f58c0d0d350d46::t_0fa5d2a80d9693 264
+gate/service.mjs
+  s_f58c0d0d350d46::t_dfb9d781a01747 324-325,327
+  s_f58c0d0d350d46::t_3af361d20f7d67 326
+  s_f58c0d0d350d46::t_885d24600b2889 323
+  s_f58c0d0d350d46::t_09960787ea8f5d 328,330
+  s_f58c0d0d350d46::t_641139c85ea37b 313-314
+gate/service.test.mjs
+  s_f58c0d0d350d46::t_e544a81e5d2c26 707-716,721
+  s_f58c0d0d350d46::t_0c7d0d49d2f0ee 717,719-720
+  s_f58c0d0d350d46::t_506a9207bc9ac7 14,700-706,718
+qualify/adoption-lib.mjs
+  s_f58c0d0d350d46::t_dcaca6ec1ea872 320,322-324
+PLAN.md
+  s_f58c0d0d350d46::t_1afc0fc0634ff9 1707
+  s_f58c0d0d350d46::t_c1a19900997a08 1066,1121
+  s_f58c0d0d350d46::t_d9ea045df9b947 1053-1065,1067-1116,1118-1120,1122-1134
+  s_f58c0d0d350d46::t_d0248b4567b2fc 1117
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "97fa361c888d0756d2dec06066638d312e370ca0",
+  "prompts": {},
+  "sessions": {
+    "s_f58c0d0d350d46": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "b586cf46-75de-4fd7-a017-c2ba9e0fa67e",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "teolin <85103697+teo-lin@users.noreply.github.com>"
+    }
+  }
+}
