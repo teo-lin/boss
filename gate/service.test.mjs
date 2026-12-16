@@ -719,3 +719,21 @@ test('a body that starts on the first line, right after its tokens, is read', ()
   const r = parseReply('NONCE-1 ASG-1 REV-abc123{"kind": "findings", "findings": []}', { ticket: 'gt-1', attempt: 1 })
   assert.deepEqual([r.nonce, r.assignmentId, r.revision, r.body], ['NONCE-1', 'ASG-1', 'abc123', { kind: 'findings', findings: [] }])
 })
+
+test('a fenced reply through the fake harness is applied, end to end', { skip }, async () => {
+  const p = project('fenced')
+  begin(p)
+  const r1 = p.commit()
+  const file = join(root, 'reply-fenced.json')
+  writeFileSync(file, JSON.stringify({ 'NONCE-': '```json\n' + JSON.stringify(handoff(r1)) + '\n```' }))
+  const r = await dispatch({ ...ctx(p), agent: [process.execPath, FAKE, '--reply-extra', file], timeoutMs: 10_000 })
+  assert.equal(r.outcome, 'applied', r.reason)
+  assert.equal(r.phase, 'test')
+  assert.equal(load(ctx(p)).state.candidate, r1)
+})
+
+test('a fence opened on the first line fails closed: the body is not read, so the report is rejected', () => {
+  const s = { ticket: 'gt-1', attempt: 1 }
+  const r = parseReply('NONCE-1 ASG-1 REV-abc123 ```json\n{"kind": "findings", "findings": []}\n```', s)
+  assert.deepEqual([r.nonce, r.assignmentId, r.revision, r.body], ['NONCE-1', 'ASG-1', 'abc123', {}])
+})

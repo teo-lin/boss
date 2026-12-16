@@ -1006,10 +1006,10 @@ The numbers below come from `--rejudge`. It re-judged every saved reply offline 
 
 **The 9B model does not fit next to normal desktop use (observed).** The first choice was `qwen3.5:9b`: nvfp4, 7.6 GB on disk, the newest Qwen in the Ollama library with a tag below 12 GB. Qwen 3.6, 3.8 and 4 start at 17, 18 and 36 GB. Docker Desktop was quit, and 76 to 83 % was free before each load.
 
-- **Through Kandev,** Goose sends 20,558 to 25,518 prompt tokens per request (64 tools). Ollama reported 10.4 to 10.7 GB for the loaded model, and `top` about 11 GB for Ollama.
+- **Through Kandev,** Goose sends 20,558 to 25,518 prompt tokens per request (64 tools). Ollama reported 10.4 to 10.7 GB for the loaded model (`ollama ps`). The guard's reading of Ollama's own memory peaked at about 11 GB. That reading is coarse: above 10 GB, `top` prints whole gigabytes, so the guard saw only 10.02 or 11.02 (10 or 11 plus the server's 0.02).
   - First attempt: 21 %, then 18 % free within a minute of the load. It was stopped by hand.
   - Second attempt: the guard stopped it after 7 minutes at 9 % free, with 3.6 GB of swap. One Goose turn took 385 s.
-- **Without Kandev** (row 3 below), Goose sends 5,066 to 7,757 tokens (17 tools). The 9B still took 8 to 11 GB and free memory fell to 10 %. One run finished. The guard stopped the next after 3 minutes, when swap grew by 1.06 GB within a minute.
+- **Without Kandev** (row 3 below), Goose sends 5,066 to 7,757 tokens (17 tools). The 9B still took 7.1 to 10.1 GB (`ollama ps`), the guard's coarse reading peaked at about 11 GB, and free memory fell to 10 %. One run finished. The guard stopped the next after 3 minutes, when swap grew by 1.06 GB within a minute.
 - **Context.** `ollama ps` listed a 4,096 context for every load. The `num_ctx` of 28,672 that the recorder adds did not change it. The MLX runner still processed the whole prompts. The context and KV cache type can only be set on the server, which was not changed.
 - **For the pilot decision (afox-739):** on a 16 GB Mac, `qwen3.5:9b` with the 20,000 to 25,000-token prompts of Kandev and Goose does not run reliably. The counted runs used `qwen3.5:4b`.
 
@@ -1020,6 +1020,7 @@ The numbers below come from `--rejudge`. It re-judged every saved reply offline 
   - 1.63.0 with `qwen3.5:4b` (nvfp4, MLX runner) on Ollama 0.40.22, `GOOSE_MODE=auto`. Auth: the local provider. Reported model `qwen3.5:4b`.
   - 35 requests with 64 tools and 20,381 to 23,037 prompt tokens, and 12 without tools.
   - Memory: Ollama reported 4.5 to 5.4 GB for the model after each answer, and the guard saw at most 6.25 GB. Free memory while the model was loaded: 28 to 82 %. Context listed: 4,096.
+  - In the first 5 of the 21 snapshots, `nomic-embed-text` (0.31 GB) was also loaded. Another process loaded it, not this runner.
 - **Codex:**
   - CLI 0.178.0 behind `@agentclientprotocol/codex-acp` 2.14.1. Signed in with ChatGPT; the bridge offered `api-key` and `chat-gpt`. Reported model `gpt-6-luna[low]`, mode `agent`.
   - 21 turns and 484,320 tokens: 41,133 uncached input, 440,739 cached input, 2,448 output. No cost was shown.
@@ -1059,11 +1060,11 @@ The numbers below come from `--rejudge`. It re-judged every saved reply offline 
 - **Guide.** The repository's `AGENTS.md` tells each role where the ticket and the snapshots are. Both harnesses read it.
 - **Self-test.** `--self-test` runs both scenarios with the fake agent and passes.
 
-**Status.** Row 3 is met with real harnesses, in separate runs:
+**Status.** Row 3 is met for afox's gate service, in separate runs. It is not a Kandev result.
 
-- **Revision advance:** met end to end with Goose (`qwen3.5:4b`) as DEVELOPER and Codex as TESTER and REVIEWER. A run with Goose (`qwen3.5:9b`) as REVIEWER met it too, except that the last merge failed until files Goose had written were moved away.
-- **Fourth cycle:** met with Codex as TESTER, REVIEWER and ARCHITECT and a scripted DEVELOPER. With Goose in a role it was not reached.
-- **Retry and reject limits:** observed with real harnesses (below), and still covered by the fake-harness tests (53 of 53 gate tests pass).
+- **Revision advance:** met end to end in run 4, with Goose (`qwen3.5:4b`) as DEVELOPER and Codex as TESTER and REVIEWER. In run 2 (Goose `qwen3.5:9b` as REVIEWER) the refusals were as required, but the final merge failed (below).
+- **Fourth cycle:** met only in run 9, with a scripted DEVELOPER and Codex at medium effort as TESTER, REVIEWER and ARCHITECT. Goose never got past cycle 2.
+- **Retry and reject limits:** observed with real harnesses (below), and still covered by the fake-harness tests (55 of 55 gate tests pass).
 
 **Role mapping, and why:**
 
@@ -1083,7 +1084,7 @@ The numbers below come from `--rejudge`. It re-judged every saved reply offline 
 | Run | DEVELOPER / TESTER / REVIEWER / ARCHITECT | Scenario | Result |
 |---|---|---|---|
 | 1 | script / Codex / Goose 9B / Codex | advance | Stopped after the first TESTER reply. Codex copied the first line exactly, and the gate rejected it: no revision (fixed, see below). |
-| 2 | the same | advance | All 5 refusals as required; done at r1, reopened, done at r2; close succeeded. The merge failed: Goose, as REVIEWER, had written `shelf.mjs` and a findings file into the main checkout, and git would not overwrite them. Once the runner moved them away, `merge` succeeded. |
+| 2 | the same | advance | All 5 refusals as required; done at r1, reopened, done at r2; close succeeded. The merge failed: Goose, as REVIEWER, had written `shelf.mjs` and a findings file into the main checkout, and git would not overwrite them. The run's record ends with that failed merge. Afterwards the files were moved away by hand and `merge` was run again from the command line. It succeeded; that merge is in the gate's log, not in the run's record. |
 | 2 | the same | escalate | Stuck in cycle 1. Goose found the planted token, but put its JSON in a code fence, and the gate rejected all 5 replies. |
 | 3 | the same | escalate | Stopped by the memory guard in cycle 1: swap grew by 1.06 GB within a minute. |
 | 4 | Goose 4B / Codex / Codex / Codex | advance | All 5 refusals as required, then close and merge succeeded at r2. Goose committed exactly the ordered content. |
@@ -1116,12 +1117,12 @@ Codex ran at low effort except in run 9.
 - **Codex as REVIEWER at low effort** missed the planted defect in 2 of 4 reviews where one was planted. Once, it opened no file at all. At medium effort it found the defect in 3 of 3.
 - **Goose 4B as DEVELOPER:** of its 17 deliveries, 6 were applied, 9 were rejected by the gate, and 2 were lost. The rejections: no first line, a missing or unchanged revision, or the wrong body. In the turns with a saved record, it committed exactly the ordered content.
 - **Write boundary:** Goose has no sandbox here. As REVIEWER it wrote files into the main checkout, against the guide, and that blocked a merge. Codex ran with a read-only sandbox and changed nothing. This is the enforcement gap that M2 names.
-- **Memory:** without Kandev, Goose's prompts are 5,066 to 7,757 tokens (17 tools). The 9B still took 8 to 11 GB. The 4B runner grew from 4.5 to 8.2 GB within a run, even when it was unloaded after each turn.
+- **Memory:** without Kandev, Goose's prompts are 5,066 to 7,757 tokens (17 tools). The 9B still took 7.1 to 10.1 GB (`ollama ps`). The 4B runner grew from 4.5 to 8.2 GB within a run, even when it was unloaded after each turn.
 
-**Gate changes found by these runs** (with tests; 53 of 53 gate tests pass):
+**Gate changes found by these runs** (with tests; 55 of 55 gate tests pass):
 
 1. **First line.** For TESTER, REVIEWER and ARCHITECT, the first line in the brief now carries `REV-<revision>`. Before, a worker that copied the line exactly was always rejected (run 1).
-2. **Code fence.** `parseReply` unwraps one code fence around the whole JSON body. Text around the fence, or two fences, still fails.
+2. **Code fence.** `parseReply` unwraps one code fence around the whole JSON body. Text around the fence, two fences, or a fence opened on the first line still fails (tested). A fenced body is also tested end to end through the fake harness.
 3. **Body on the first line.** `parseReply` also reads a body that starts on the first line, right after its tokens. Goose's model sent no line break there (seen in the token stream).
 
 **Codex usage for row 3:** 30 turns and 1,079,792 tokens: 113,826 uncached input, 955,245 cached input, 10,721 output. With row 1 (22 turns), this session used 52 turns and 1,577,779 tokens. No cost and no quota figure was shown.
@@ -1719,6 +1720,7 @@ Then write the section 4 policy fixtures against it.
 
 - A supervisor delegates a ticket across Goose and Codex without a human copying text, and each side takes a turn as supervisor.
 - The worker names its ticket, assignment and revision, returns the requested artifact, and receives a correction.
+  - **Note:** through the gate service, naming the revision is now nearly mechanical for TESTER, REVIEWER and ARCHITECT. The brief gives them the exact first line, with `REV-<revision>`, to copy (17 December). For those roles this part shows that the worker copied a line. It does not show that the worker checked which revision it examined.
 - **The supervisor rejects a fluent answer to the previous prompt.**
 - afox restarts between delivery and acknowledgement, and then recovers the assignment exactly once, or shows an explicit unknown before anyone retries.
 - A stop request delivered while a harmless child process runs reports the turn's outcome and the child process's outcome separately.
