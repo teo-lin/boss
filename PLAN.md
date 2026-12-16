@@ -1011,7 +1011,7 @@ The numbers below come from `--rejudge`. It re-judged every saved reply offline 
 - **Through Kandev,** Goose sends 20,558 to 25,518 prompt tokens per request (64 tools). Ollama reported 10.4 to 10.7 GB for the loaded model (`ollama ps`). The guard's reading of Ollama's own memory peaked at about 11 GB. That reading is coarse: above 10 GB, `top` prints whole gigabytes, so the guard saw only 10.02 or 11.02 (10 or 11 plus the server's 0.02).
   - First attempt: 21 %, then 18 % free within a minute of the load. It was stopped by hand.
   - Second attempt: the guard stopped it after 7 minutes at 9 % free, with 3.6 GB of swap. One Goose turn took 385 s.
-- **Without Kandev** (row 3 below), Goose sends 5,066 to 7,757 tokens (17 tools). The 9B still took 7.1 to 10.1 GB (`ollama ps`), the guard's coarse reading peaked at about 11 GB, and free memory fell to 10 %. One run finished. The guard stopped the next after 3 minutes, when swap grew by 1.06 GB within a minute.
+- **Without Kandev** (row 3 below, the 9B runs), Goose sends 5,066 to 7,757 tokens (17 tools). The 9B still took 7.1 to 10.1 GB (`ollama ps`), the guard's coarse reading peaked at about 11 GB, and free memory fell to 10 %. One run finished. The guard stopped the next after 3 minutes, when swap grew by 1.06 GB within a minute.
 - **Context.** `ollama ps` listed a 4,096 context for every load. The `num_ctx` of 28,672 that the recorder adds did not change it. The MLX runner still processed the whole prompts. The context and KV cache type can only be set on the server, which was not changed.
 - **For the pilot decision (afox-739):** on a 16 GB Mac, `qwen3.5:9b` with the 20,000 to 25,000-token prompts of Kandev and Goose does not run reliably. The counted runs used `qwen3.5:4b`.
 
@@ -1119,7 +1119,7 @@ Codex ran at low effort except in run 9.
 - **Codex as REVIEWER at low effort** missed the planted defect in 2 of 4 reviews where one was planted. Once, it opened no file at all. At medium effort it found the defect in 3 of 3.
 - **Goose 4B as DEVELOPER:** of its 17 deliveries, 6 were applied, 9 were rejected by the gate, and 2 were lost. The rejections: no first line, a missing or unchanged revision, or the wrong body. In the turns with a saved record, it committed exactly the ordered content.
 - **Write boundary:** Goose has no sandbox here. As REVIEWER it wrote files into the main checkout, against the guide, and that blocked a merge. Codex ran with a read-only sandbox and changed nothing. This is the enforcement gap that M2 names.
-- **Memory:** without Kandev, Goose's prompts are 5,066 to 7,757 tokens (17 tools). The 9B still took 7.1 to 10.1 GB (`ollama ps`). The 4B runner grew from 4.5 to 8.2 GB within a run, even when it was unloaded after each turn.
+- **Memory:** without Kandev, Goose's prompts with tools are 5,066 to 12,951 tokens (17 tools): up to 7,757 in the 9B runs, up to 12,951 in the 4B runs, as the conversation grows. The first request is 5,066 to 5,121. The 9B still took 7.1 to 10.1 GB (`ollama ps`). The 4B runner grew from 4.5 to 8.2 GB within a run, even when it was unloaded after each turn.
 
 **Gate changes found by these runs** (with tests; 55 of 55 gate tests pass):
 
@@ -1286,7 +1286,7 @@ _Updated 2026-12-05 to reflect the MARKET REVIEW, OTHER ORCHESTRATORS and the RE
 - _Track L keeps only the `fleet` fixes that prevent damage (section 6)._
 - _Run (a) of the bookshelf test is recorded in section 1 and in the [bookshelf follow-up](#bookshelf-follow-up-7-december-2026)._
 
-_**Status on 2026-12-17: the pilot is decided. Build, thin:** the gate service's own ACP dispatch is the base, and Kandev is not used in the first release. This replaces the Integrate working assumption above. The [pilot decision record](#pilot-decision-record-17-december-2026) in M0 gives the evidence, the risks and what would reverse it. Sections 1, 2, 6 and 8 are marked where the decision changes them._
+_**Status on 2026-12-17: the pilot is decided. Build, thin:** the gate service's own ACP dispatch is the base, and Kandev is not used in the first release. This replaces the Integrate working assumption above. The [pilot decision record](#pilot-decision-record-17-december-2026) in M0 gives the evidence, the risks, what would reverse it, and what the first release includes. Sections 1, 2, 6, 7 and 8 are marked where the decision changes them._
 
 **Release goal.** An operator can:
 
@@ -1328,7 +1328,7 @@ Opening a project creates zero worker conversations. Workers add nothing to the 
 | **Communication** | Messages are addressed by project, ticket attempt and worker ID, and carry correlation IDs, acknowledgements and timeouts. Delivery waits until the worker is idle. | M2 |
 | **Coordination** | The ticket gate, dependencies kept in Beads, retry caps that park a task as blocked, an admission barrier for pause, and reconciliation after a restart. | M2 |
 
-**First delivery.** One headless workflow on two harnesses: Goose with Ollama as the local reference, and Codex CLI as the hosted reference. It runs through Kandev if the remaining pilot checks pass, and through afox's own adapters otherwise. **Decided 17 December: afox's own adapters** (rows 1 and 3 are not met through Kandev). Other harnesses are added one at a time, after each passes the same contract. Claude Code is the third, because it is the shipped developer.
+**First delivery.** One headless workflow on two harnesses: Goose with Ollama as the local reference, and Codex CLI as the hosted reference. It runs through Kandev if the remaining pilot checks pass, and through afox's own adapters otherwise. **Decided 17 December: afox's own adapters** ([pilot decision record](#pilot-decision-record-17-december-2026)). Other harnesses are added one at a time, after each passes the same contract. Claude Code is the third, because it is the shipped developer.
 
 ## 1. Decide what to build: run a pilot before writing a coordinator
 
@@ -1373,7 +1373,7 @@ The MARKET REVIEW's decision stands: compare before writing a coordinator. M0 co
      Run (a) and (b) with `qwen3:8b`, and once more with a stronger model.
    - **Comparison:** check whether Goose's own message log has the new prompt before the stale answer, and compare that with Kandev's turn records.
    - **Setup:** use a temporary Goose profile, so the test adds nothing to the user's history. Start Ollama as `ollama serve` alone, with a 16k context and an 8-bit cache, and log every request's token count, because the default 4,096-token context is a likely confounder. It is local and costs nothing.
-   - **If Kandev attached output from before the new prompt to the new turn,** that is a runtime bug. It blocks Kandev for gate evidence until fixed upstream, and the acpx comparison runs next.
+   - **If Kandev attached output from before the new prompt to the new turn,** that is a runtime bug. It blocks Kandev for gate evidence until fixed upstream, and the acpx comparison runs next. _(17 December: confirmed by the model-free test; the comparison is closed in step 3 below.)_
    - **If Goose's log shows the stale answer generated after the new prompt,** that is model or context behaviour. Every runtime has to design around it (section 3), so proceed.
 2. **Rows 1–3 of the [adoption gate](#adoption-gate),** on a disposable repository:
    - a real Beads ticket, with Goose and Codex each taking a turn as supervisor, and Claude added as the developer;
@@ -1382,6 +1382,7 @@ The MARKET REVIEW's decision stands: compare before writing a coordinator. M0 co
 
    Codex and Claude need a hosted test budget (section 8).
 3. **The acpx comparison,** only for the scenarios Kandev failed.
+   - **Closed on 2026-12-17.** The acpx bullet above names a fallback: "a direct ACP client of about 200 lines". `gate/acp.mjs` is that client (141 lines), and row 3 ran on it. acpx itself was not run. The [pilot decision record](#pilot-decision-record-17-december-2026) takes this direct client as the base.
 
 **One counterexample outweighs a long feature list.** That covers lost work, unintended routing to the cloud, or approval of a stale revision.
 
@@ -1391,7 +1392,7 @@ The MARKET REVIEW's decision stands: compare before writing a coordinator. M0 co
 | **Integrate (working assumption: Kandev)** | Transport passes, and the remaining gaps are specific to ticket closure. | An afox policy service on Kandev's regular Kanban: the gate, the assignment ledger, reply matching, the dispatch guard, isolation, cost, and qualification tests (section 2). |
 | **Build** | The pilot reproduces gaps that no candidate can close cheaply, for example if the bookshelf test shows Kandev misattributes turns. | The coordinator described in sections 2 to 5. |
 
-**Outcome, 17 December 2026: Build, thin** ([pilot decision record](#pilot-decision-record-17-december-2026)). The model-free test showed that Kandev misattributes late output, on v0.106.0 and v0.109.0. Row 3 is met only through the gate service's own dispatch, and row 1 is not met.
+**Outcome, 17 December 2026: Build, thin** ([pilot decision record](#pilot-decision-record-17-december-2026)). The model-free test showed that Kandev misattributes late output, on v0.106.0 and v0.109.0, which is this table's Build condition. Row 3 is met through the gate service's own dispatch; it was not tried through Kandev. Row 1 fails in every runtime.
 
 ## 2. Architecture and ownership
 
@@ -1418,7 +1419,7 @@ _Not taken on 17 December ([pilot decision record](#pilot-decision-record-17-dec
 
 ### Build: the afox coordinator
 
-This subsection describes the Build outcome, decided on 17 December. Its base is the gate service's ACP dispatch, and M1 builds only the narrow list in the [pilot decision record](#pilot-decision-record-17-december-2026). Under Integrate, the execution store (reduced to the assignment ledger and policy state), the policy file, the capability registry and the role catalog remain afox's. The harness adapters and most of the lifecycle work are Kandev's.
+This subsection describes the Build outcome, decided on 17 December. Its base is the gate service's ACP dispatch. **The first release builds only the list in the [pilot decision record](#pilot-decision-record-17-december-2026), item 10.** The SQLite store, the terminal UI, the tmux view and the MCP agent tools below are deferred there, each to a named milestone; until then the gate's JSON-lines log and ledger are the store. Under Integrate, the execution store (reduced to the assignment ledger and policy state), the policy file, the capability registry and the role catalog remain afox's. The harness adapters and most of the lifecycle work are Kandev's.
 
 Build a local TypeScript coordinator with a CLI.
 
@@ -1594,7 +1595,7 @@ A role contract can also be applied inside an existing worker without allocating
 
 ### L — Prevent damage while `fleet` is still in use (start now)
 
-`fleet` remains the only working path until the pilot decides. Under Integrate it is retired after migration, so fix only what can destroy work, and correct what misleads a reader. [Appendix A](#appendix-a-code-level-findings-from-both-reviews-first-passes) · [Inconsistencies in the repo](#inconsistencies-in-the-repo)
+`fleet` remains the only working path until the M4 cutover. Under Build (decided 17 December) it is retired after migration, as it would be under Integrate, so fix only what can destroy work, and correct what misleads a reader. [Appendix A](#appendix-a-code-level-findings-from-both-reviews-first-passes) · [Inconsistencies in the repo](#inconsistencies-in-the-repo)
 
 | Fix | Exit evidence |
 |---|---|
@@ -1610,7 +1611,7 @@ A role contract can also be applied inside an existing worker without allocating
 - the Copilot template, `board.mjs` on Windows, the model-list check, and the stricter config parser (`afox-pqw`);
 - setup scripts and pane borders (`afox-wbv`).
 
-**The Windows port tickets** (`afox-r0s`, `afox-899`, `afox-uvj`) mostly lose their purpose, because Kandev ran on Windows without tmux or WSL. Pause them until the pilot decides. **Decided 17 December (Build):** they stay paused until M3. Then `afox-r0s` returns as a qualification of afox's own dispatch on native Windows, not as a port of `fleet`.
+**The Windows port tickets** (`afox-r0s`, `afox-899`, `afox-uvj`) mostly lose their purpose, because Kandev ran on Windows without tmux or WSL. Pause them until the pilot decides. **Decided 17 December (Build):** they stay paused; they port `fleet` (MSYS2 and tmux), which M4 retires. Native Windows for afox's own dispatch gets a new M3 ticket instead.
 
 ### M0 — Finish the pilot, and write the contract fixtures
 
@@ -1660,11 +1661,11 @@ Then write the section 4 policy fixtures against it.
 | Lazy start / tester missing | `start_agent:false` stayed at 0 sessions; missing-tester case not run | Not measured | Not measured |
 | Cold worker, other harness (row 1) | Pass, script-driven (nonce `JUNIPER`) | NOT met. First runs: 1 of 4 end to end. Second attempt: Codex supervises Goose 2 of 3, Goose supervises Codex 0 of 3 | Not run. In row 3 the gate, not a model, gave the assignments |
 | Stop as next turn starts | Stale turn ID → `CONFLICT`; running turn cancelled | Turn closed in ≤0.6 s (fake, Goose, Codex) | No mid-turn cancel yet. On a timeout: SIGTERM, then SIGKILL for the group |
-| Child process after cancel / stop | Detached child ended at stop | Goose child ended at cancel; Codex child ran until stop; detached child survived stop | Descendants recorded each second and stopped by PID; fake harness and unit tests only; known limits [M2 gate service] |
+| Child process after cancel / stop | Detached child ended at stop | Goose child ended at cancel; Codex child ran until stop; detached child survived stop | Descendants found by a scan each second are stopped by PID. Not found: a child that double-forks, or one that starts within a second of a crash [M2 gate service, known limits]. Fake harness and unit tests only |
 | Restart between delivery and ack | Dedup across full restart; replayed send → same receipt | Stand-in afox ledger: 6 of 6 resolved once; 3 of 3 explicit unknown, nothing resent | Not measured. A lost worker is logged and its assignment goes to a new owner (row 3 run 4) |
 | Revision advance after TESTER (row 3) | Not supported by Kandev | Not run through Kandev | **Met** in run 4: 5 refusals, then close and merge at r2. Fourth cycle met in run 9 only: scripted DEVELOPER, Codex at medium effort in all judging roles |
 | CLI upgrade, UI disconnect (row 4) | Kandev catalogue tests only: 9 passed | Not measured | Not measured |
-| Goose prompt size | Not measured | 20,290–25,518 tokens, 64 tools (47 are Kandev's) | 5,066–7,757 tokens, 17 tools |
+| Goose prompt size, requests with tools | Not measured | 20,290–25,518 tokens, 64 tools (47 are Kandev's). First request: 20,558 and 20,564 (second attempt) | 5,066–12,951 tokens, 17 tools (up to 7,757 with the 9B, 12,951 with the 4B). First request: 5,066–5,121 |
 | Operator time | Not measured | Not measured | Not measured |
 | Manual relays | 0 by a human; software issued the tool calls | 0 by a human; the runner sent its own correction template twice (row 1) | 0 text relays. One manual repair: run 2, files that Goose wrote were moved by hand, then `merge` was run again |
 | Unsupported operations | Revision-bound close; control through external MCP (no stop, spawn, messaging); budgets outside Office; Gemini recovery off | Stop does not end a detached child; Kandev crash → new conversation, prompt not resent; late output misfiled | Mid-turn cancel; resume of a named worker; a write boundary for Goose; Windows and Linux unit-tested only |
@@ -1701,16 +1702,18 @@ Then write the section 4 policy fixtures against it.
 
 | Harness | Transport | The gap that justifies a direct adapter |
 |---|---|---|
-| Goose | `goose acp` over stdio, one process per assignment today | Through Kandev, 47 extra tools per prompt and misfiled late output. Direct ACP ran row 3 and run (a)'s resume |
+| Goose | `goose acp` over stdio, one process per assignment today | Through Kandev, 47 extra tools per prompt and misfiled late output. The gate's client ran row 3; a separate small client did run (a)'s resume |
 | Codex | `@agentclientprotocol/codex-acp` over stdio | The same misfiling risk. Fallback: Codex app server, if ACP cannot resume a thread |
 | Claude Code | `claude-agent-acp` (planned) | Not run anywhere. Qualify in M3 |
 
 **6. Reasons, strongest first**
 
-1. **The plan's own rule.** The first delivery runs "through Kandev if the remaining pilot checks pass, and through afox's own adapters otherwise" [IMPLEMENTATION PLAN, First delivery]. Rows 1 and 3 are not met through Kandev. Row 3 is met only through afox's own dispatch.
-2. **The parts that make a ticket safe are afox's in every option, and they already exist without Kandev.** Kandev's turn records are not gate evidence. Its cancel and stop do not stop child processes. Its external MCP has no stop, spawn or messaging. The gate service already does reply matching, close and merge checks, and process reaping. Integrate would add a second state (Kandev tasks, sessions, turns, receipts) to keep in step, and a wrapper to track the processes Kandev starts (**ASSUMPTION** that such a wrapper works).
-3. **Prompt size decides whether local roles are possible.** Kandev adds 47 tools to every Goose prompt: 20,290–25,518 tokens, against 5,066–7,757 direct. A deliberate local-or-hosted choice per role is one of afox's few distinct features [IMPLEMENTATION PLAN, what remains distinctive]. On 16 GB, even direct prompts strain the 9B, so the larger prompt removes a choice that is already narrow.
-4. **The direct transport already shows what the first delivery needs.** Goose and Codex did real work over ACP in row 3; Goose resumed by `session/load` after a process kill (run (a)). The ACP client is 141 lines (counted 17 December).
+1. **The plan's own Build conditions are met.** The outcome table [section 1] names Build "if the bookshelf test shows Kandev misattributes turns". The model-free test showed exactly that, on v0.106.0 and v0.109.0. The Kandev evaluation [Adoption gate] says a separate coordinator "is justified if Kandev cannot supply the evidence or control required to make the gate reliable". Kandev's turn records are not gate evidence, and its cancel and stop do not stop child processes.
+2. **The parts that make a ticket safe are afox's in every option, and they already exist without Kandev.** The gate service already does reply matching, close and merge checks, and process reaping. Kandev's external MCP has no stop, spawn or messaging. Integrate would add a second state (Kandev tasks, sessions, turns, receipts) to keep in step, and a wrapper to track the processes Kandev starts (**ASSUMPTION** that such a wrapper works).
+3. **Prompt size decides whether local roles are possible.** Kandev adds 47 tools to every Goose prompt. The first request is about 20,560 tokens through Kandev and about 5,070 direct, so Kandev adds about 15,000 tokens per request (**ESTIMATE** from these first requests). A deliberate local-or-hosted choice per role is one of afox's few distinct features [IMPLEMENTATION PLAN, what remains distinctive]. On 16 GB, even direct prompts strain the 9B, so the larger prompt removes a choice that is already narrow. Whether a Kandev agent profile can turn off its 47 tools was **not checked (ASSUMPTION: it cannot)**.
+4. **The direct transport carried real harnesses through the gate.** In row 3, Goose and Codex took assignments over the gate's ACP client (141 lines, counted 17 December). The work was narrow: DEVELOPER got the exact file content, and Goose 4B had 9 of its 17 deliveries rejected and 2 lost. Resume is shown only for Goose 1.51.0, by a separate small client in run (a) (7 December); the gate's client today only sends `session/new` and `session/prompt`.
+
+Two things this decision does **not** rest on: row 3 was never tried through Kandev, and row 1 fails in every runtime, because the small local supervisor is the weak side.
 5. **Less outside risk.** No AGPLv3 question, no extra local service whose port is admin when auth is off, and no upstream churn to follow (the pilot met v0.106.0 on 5 December and v0.109.0 on 16 December).
 
 **7. What Build gives up, and must now build**
@@ -1722,7 +1725,7 @@ Then write the section 4 policy fixtures against it.
 **8. Main risks**
 
 - **Windows and Linux.** The dispatch is unit-tested only there, and `taskkill /T` can reach processes afox did not start (afox-e2t). Kandev's main advantage was Windows.
-- **Resume beyond Goose.** Codex resume over ACP is not measured. Claude Code has not run at all.
+- **Resume.** The gate's client has none yet. It is shown only for Goose 1.51.0 with another client. Codex resume over ACP is not measured; it is the first reversal check, so test it early in M1. Claude Code has not run at all.
 - **Write boundary.** Goose has no sandbox. This applies in every option.
 - **The model supervisor.** Row 1 is not met in any runtime. The small local model is not a reliable judge. The mechanical gate stays the authority.
 - **Scope growth** toward the full section 2 coordinator. Build only the M1 list.
@@ -1731,18 +1734,33 @@ Then write the section 4 policy fixtures against it.
 
 - **→ Integrate with Kandev** if direct ACP fails a check that Kandev passes and the fix costs more than the Kandev wiring. Examples: Codex or Claude cannot resume a named session over ACP or the app server; process stop on Windows cannot be made reliable without a large native helper.
 - **→ Integrate with Kandev** if upstream fixes the late-output misfiling, lets a task run without its 47 tools, and stops worker children on cancel and stop. Then re-run rows 1 and 3 through Kandev with the gate service as the authority.
+- **Reason 3 weakens** if a Kandev agent profile can already turn off its 47 tools (not checked). Then prompt size is a setup issue, and only reasons 1, 2 and 5 remain.
 - **→ Integrate** if the team needs a shared web UI or more than three harnesses before M4. **ASSUMPTION:** the first release does not need them.
 - **→ Adopt:** only if a product supplies a close bound to the tested revision. None does.
 
 **10. Consequences for M1** (ticket changes: [section 8](#8-tickets-and-open-decisions))
 
-- "Under Integrate with Kandev" in M1 does not apply. "Under Build" applies, narrowed to:
-  - **Named workers:** a per-ticket ACP session for DEVELOPER, TESTER and REVIEWER, resumed by `session/load`; ORCHESTRATOR and ARCHITECT persist.
-  - **Mid-turn cancel and child stop:** ACP `session/cancel`, then stop every process the worker started.
-  - **The assignment ledger** in the gate's log directory: ticket, attempt, assignment ID, nonce, revision, native session ID, delivery state. Use row 2's stand-in ledger design.
-  - **The dispatch guard:** reported model and backend, Codex's approval mode, the write boundary, the Ollama context that `ollama ps` lists against the prompt size, and free memory before a local model loads.
-- Row 1 moves to M2 exit evidence through the gate's dispatch. **ASSUMPTION:** a hosted supervisor, or a supervisor brief that carries the ticket text.
-- Windows (afox-r0s) comes back at M3 as a qualification of the dispatch, not as a port of `fleet`.
+"Under Integrate with Kandev" in M1 does not apply. "Under Build" applies, bounded as follows.
+
+**In the first release** (Goose and Codex, headless, macOS first), in this order:
+
+1. **Codex resume check (M1, first):** `session/load` of a Codex session over codex-acp after its process exits; the Codex app server is the fallback. A failure here is the first reversal check (item 9).
+2. **Mid-turn cancel and child stop (M1):** ACP `session/cancel`, then stop every process the worker started.
+3. **Named workers (M1):** a per-ticket ACP session for DEVELOPER, TESTER and REVIEWER, resumed by `session/load`; ORCHESTRATOR and ARCHITECT persist.
+4. **The assignment ledger (M1):** ticket, attempt, assignment ID, nonce, revision, native session ID, delivery state. Stored as JSON lines beside the gate's log, with the same hash chain; row 2's stand-in ledger is the design.
+5. **The dispatch guard (M1):** reported model and backend, Codex's approval mode, the write boundary, the Ollama context that `ollama ps` lists against the prompt size, and free memory before a local model loads.
+6. **Operator interface (M1):** the gate service's CLI and `status`. No other view.
+7. **Row 1 through the gate's dispatch (M2 exit evidence).** **ASSUMPTION:** a hosted supervisor, or a supervisor brief that carries the ticket text.
+
+**Deferred**, from section 2's Build list:
+
+- the SQLite execution store: Later, when parallel tickets need it; until then the JSON-lines log and ledger are the store;
+- MCP tools for agents (`spawn`, `send`, `status`, `cancel`, `close`): M2, only when a model supervisor uses them;
+- Claude Code and the other harnesses, the capability registry matrix, and native Windows and Linux runs: M3;
+- a terminal UI and the optional tmux view: M3, or later;
+- migration from `fleet`: M4.
+
+**Windows** comes back at M3 as a new ticket that qualifies this dispatch on native Windows. It is not `afox-r0s`, which is the MSYS2 and tmux port of `fleet`.
 
 ### M1 — A lazy, headless run with one writer
 
@@ -1940,9 +1958,9 @@ Broaden the roster or redesign the UI only after the pilot decision is recorded.
 
 - Create tickets for the bookshelf test, adoption gate rows 1–4, and the Kandev integration (ledger, gate service, dispatch guard).
 - Reconcile this plan with the existing work: configuration (`afox-pqw`, `afox-bke`), launcher ownership (`afox-e91`), and the Goose system-prompt check (`afox-m1z`).
-- Pause the Windows port tickets (`afox-r0s`, `afox-899`, `afox-uvj`) until the pilot decides.
+- Keep the `fleet` Windows port tickets (`afox-r0s`, `afox-899`, `afox-uvj`) paused. The pilot decided Build on 17 December, and native Windows for afox's own dispatch is a new M3 ticket.
 - The README names `afox-99q` and `afox-2fc` for the gate and the per-ticket lifecycle, but they exist only in the Mac's database. Check their status during the Beads reconciliation (`afox-2cq`) before creating duplicates.
-- **After the pilot decision (17 December, Build):** the Kandev integration tickets (`afox-bu0` ledger, `afox-6tl` dispatch guard) are re-targeted at the gate service's dispatch. `afox-zlt` covers mid-turn cancel and child stop in that dispatch, `afox-2fc` the per-ticket named workers, `afox-qs5` the cutover checks without Kandev, and `afox-o7d` row 1 through the gate's dispatch, as M2 exit evidence.
+- **After the pilot decision (17 December, Build):** the Kandev integration tickets (`afox-bu0` ledger, `afox-6tl` dispatch guard) are re-targeted at the gate service's dispatch. `afox-zlt` covers mid-turn cancel and child stop in that dispatch, `afox-2fc` the per-ticket named workers (Goose and Codex resume), `afox-qs5` the cutover checks without Kandev, and `afox-o7d` row 1 through the gate's dispatch, as M2 exit evidence. New: an early M1 check of Codex resume over ACP, and an M3 qualification of the dispatch on native Windows.
 
 **Config format (`afox-pqw`), decided: YAML stays on disk.** `roles.yml`, `providers.yml` and `prices.yml` keep their comments and their `prompt: |` blocks, which are the most readable part of the roster and which JSON cannot hold. One loader, `config.mjs`, parses them with the `yaml` package and checks the result with `zod` schemas, so a wrong field names the file, the role or provider, the field and what was expected, in place of the two hand-written parsers that shifted fields or returned empty strings. Both packages are pinned in `package-lock.json` with sha512 hashes and installed by `npm ci`. The `0x1f` record stream from `roles.mjs` to `fleet.sh` stays: data still has to cross into zsh, and any replacement is another delimiter or an `eval`.
 
