@@ -63,19 +63,20 @@ function findOnPath(name) {
 }
 
 // Pass the home of an earlier instance to restart Kandev on the same data.
-// extraPath and env let a test put a recording shim (for example a real `goose`) in front.
 export async function startKandev({ kandev, port, home: reuse = null, extraPath = [], env: extraEnv = {} }) {
-  // Kandev splits a custom agent's command on whitespace, and Windows limits the length
-  // of the socket path under the home folder: both rule out long or spaced paths. Kandev
-  // also refuses a home under a symlink, such as macOS's /var, hence realpathSync.
+  // Kandev splits agent commands on spaces and refuses a home under a symlink (macOS /var).
   const home = reuse || mkdtempSync(join(realpathSync(tmpdir()), 'kq-')).replaceAll('\\', '/')
   if (/\s/.test(home + AGENT)) throw new Error(`paths must not contain spaces: ${home} ${AGENT}`)
+  const socket = `${home}/supervisor/control.sock`
+  if (!WIN && socket.length > 103) throw new Error(`Kandev's socket path is ${socket.length} characters, over the unix limit of 103: ${socket}; use a shorter home`)
   mkdirSync(`${home}/agents`, { recursive: true })
 
   const env = {}
   for (const [k, v] of Object.entries(process.env)) if (k.toUpperCase() !== 'PATH') env[k] = v
   const sys = WIN ? [join(process.env.SystemRoot || 'C:/Windows', 'System32'), process.env.SystemRoot || 'C:/Windows'] : ['/usr/bin', '/bin']
   env.PATH = [...extraPath, dirname(process.execPath), findOnPath('git'), ...sys].filter(Boolean).join(delimiter)
+  // Kandev's agent discovery also probes folders under HOME, such as ~/.local/bin.
+  if (!WIN) { env.HOME = `${home}/user-home`; mkdirSync(env.HOME, { recursive: true }) }
   Object.assign(env, { KANDEV_HOME_DIR: home, OLLAMA_HOST: '127.0.0.1:9', GOOSE_PATH_ROOT: `${home}/goose` }, extraEnv)
 
   const logFile = `${home}/kandev.log`
