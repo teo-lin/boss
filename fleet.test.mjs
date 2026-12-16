@@ -1,5 +1,4 @@
-// fleet.sh on a private tmux server, home and state dir, with dummy providers that spend nothing.
-//   node --test fleet.test.mjs
+// fleet.sh on a private tmux server, home and state dir, with dummy providers that spend nothing: node --test fleet.test.mjs
 
 import { test, beforeEach, after } from 'node:test'
 import assert from 'node:assert/strict'
@@ -110,6 +109,15 @@ test('an unknown session is refused and nothing is built', { skip: !hasTmux }, (
   assert.match(r.stderr, /no tmux session 'nosuch'/)
   assert.equal(JSON.stringify(windows()), before)
   assert.ok(!readdirSync(stateDir).some((f) => f.startsWith('fleet-.')), 'state keyed by an empty session')
+})
+
+test('a launch, --cost and --release by session name all find the same fleet', { skip: !hasTmux }, () => {
+  assert.equal(fleet('t', dir).status, 0)
+  const cost = fleet('--cost', 't')
+  assert.equal(cost.status, 0, cost.stderr)
+  assert.match(cost.stdout, /FIVE/)
+  assert.match(fleet('--release', 't').stdout, /released %\d+\nreleased %\d+/)
+  assert.match(fleet('--cost', 'nosuch').stderr, /no tmux session 'nosuch'/)
 })
 
 test('a failed launch keeps fleet-notes and the previous fleet, and leaves no partial window', { skip: !hasTmux }, () => {

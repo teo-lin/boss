@@ -3,7 +3,6 @@
 // fields separated by US (0x1f):
 //   CFG<US>key<US>value
 //   ROLE<US>name<US>prompt<US>tools<US>cmd<US>tools_flag<US>bin<US>provider.model<US>prompt_style<US>stand_down
-// stand_down is empty for system-style providers; fleet.sh decides where it goes.
 // Not tab: tab is IFS whitespace, so zsh's `read` collapses runs of them and an
 // empty field (a provider with no tools_flag) silently shifts every later one.
 // Handles only the subset these files use: scalars, `|` blocks, a `roles:` list,

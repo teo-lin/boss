@@ -28,10 +28,19 @@ manifest_for() { print -r -- "$STATE_DIR/fleet-${1//[^A-Za-z0-9]/_}.json" }
 # Marker, not name ("session:fleet" prefix-matches "fleet-notes"); clause 2 adopts pre-marker fleets with any labelled pane.
 OWNED_AWK='($2=="1" || ($3!="" && $4=="fleet" && NF==4)) && !seen[$1]++ {print $1}'
 owned_windows() { tmux list-panes -s -t "$1" -F '#{window_id}|#{@afox_fleet}|#{@role}|#{window_name}' 2>/dev/null | awk -F'|' "$OWNED_AWK" }
+# A name, an id ($43) or nothing (the current session) all map to one id; tmux prints nothing, exit 0, for an unknown one.
+session_id() {
+  local id
+  if [ -n "$1" ]; then id="$(tmux display-message -p -t "$1:" '#{session_id}' 2>/dev/null)" || true
+  else id="$(tmux display-message -p '#{session_id}' 2>/dev/null)" || true; fi
+  print -r -- "$id"
+}
+no_session() { echo "no tmux session '${1:-(current)}'; nothing done" >&2; exit 1 }
 
 if [ "$1" = "--cost" ]; then
   shift
-  CSESS="${1:-$(tmux display-message -p '#{session_id}')}"
+  CSESS="$(session_id "$1")"
+  [ -n "$CSESS" ] || no_session "$1"
   CMAN="$(manifest_for "$CSESS")"
   [ -f "$CMAN" ] || { echo "no fleet manifest for $CSESS — spawn a fleet first" >&2; exit 1 }
   exec node "$COST_MJS" report "$CMAN"
@@ -39,7 +48,8 @@ fi
 
 if [ "$1" = "--release" ]; then
   shift
-  RSESS="${1:-$(tmux display-message -p '#{session_id}')}"
+  RSESS="$(session_id "$1")"
+  [ -n "$RSESS" ] || no_session "$1"
   HELD_PANES=""
   for w in $(owned_windows "$RSESS"); do
     HELD_PANES+="$( { tmux list-panes -t "$w" -F '#{pane_id}|#{@held}' 2>/dev/null || true } | awk -F'|' '$2=="1"{print $1}')"$'\n'
@@ -49,15 +59,13 @@ if [ "$1" = "--release" ]; then
     exit 0
   fi
   for p in ${(f)HELD_PANES}; do
-    tmux send-keys -t "$p" Enter
-    echo "released $p"
+    if tmux send-keys -t "$p" Enter 2>/dev/null; then echo "released $p"; else echo "skipped $p: it closed"; fi
   done
   exit 0
 fi
 
-# Session IDs ($43), not names: VSCode names sessions numerically, so a bare
-# "36" is parsed as window index 36 half the time.
-SESS="${1:-$(tmux display-message -p '#{session_id}')}"
+# Resolved to an id ($43) before use: VSCode names sessions numerically, and a bare "36" can parse as window 36.
+SESS="$1"
 
 # Machine-specific paths (CLAUDE_CONFIG_DIR) live here, not in the tracked
 # files. `set -a` so roles.mjs sees them.
@@ -145,11 +153,25 @@ done
 
 NEW_WIN=""
 if [ -z "$FLEET_DRY_RUN" ]; then
-  # One lock and one manifest per session, whether it was named, given as $43, or left implicit.
-  # tmux prints nothing and exits 0 for an unknown session, so test the output, not the status.
+  # A signal is only noted: acting at once would race the tmux call in flight, which then builds into a dead window.
+  GOT_SIGNAL=0
+  BUILDING=0
+  # Everything afox owns that was not there before is this launch's own: the lock rules out any other launch.
+  drop_new() {
+    (( BUILDING )) || return 0
+    for w in $(owned_windows "$SESS"); do
+      (( ${OLD_WINDOWS[(Ie)$w]} )) || tmux kill-window -t "$w" 2>/dev/null || true
+    done
+  }
+  stop_if_signalled() { if (( GOT_SIGNAL )); then drop_new; exit $GOT_SIGNAL; fi }
+  trap 'drop_new' EXIT
+  trap 'GOT_SIGNAL=129' HUP
+  trap 'GOT_SIGNAL=130' INT
+  trap 'GOT_SIGNAL=143' TERM
   ASKED="$SESS"
-  SESS="$(tmux display-message -p -t "$ASKED" '#{session_id}' 2>/dev/null)" || true
-  [ -n "$SESS" ] || { echo "no tmux session '$ASKED'; nothing built" >&2; exit 1 }
+  SESS="$(session_id "$ASKED")"
+  stop_if_signalled
+  [ -n "$SESS" ] || no_session "$ASKED"
   # Interleaved launches half-build both windows; flock, unlike a pid file, frees itself however we die.
   zmodload zsh/system
   zsystem supports flock || { echo "this zsh cannot lock files (zsystem flock), so fleet cannot refuse a second launch; not starting" >&2; exit 1 }
@@ -160,15 +182,8 @@ if [ -z "$FLEET_DRY_RUN" ]; then
     echo "another fleet launch is still building session $SESS; not starting a second one" >&2; exit 1
   }
   OLD_WINDOWS=($(owned_windows "$SESS"))
-  # The old fleet stays up until the new one is complete; a failed or interrupted build removes only its own window.
-  drop_new() { if [ -n "$NEW_WIN" ]; then tmux kill-window -t "$NEW_WIN" 2>/dev/null; fi }
-  GOT_SIGNAL=0
-  stop_if_signalled() { if (( GOT_SIGNAL )); then drop_new; exit $GOT_SIGNAL; fi }
-  trap 'drop_new' EXIT
-  # Only noted: acting at once would race the tmux call still in flight, which then builds into a dead window.
-  trap 'GOT_SIGNAL=129' HUP
-  trap 'GOT_SIGNAL=130' INT
-  trap 'GOT_SIGNAL=143' TERM
+  BUILDING=1
+  stop_if_signalled
 fi
 
 # -d throughout so panes do not steal focus while the window is being built.
@@ -266,11 +281,11 @@ for i in {1..${#NAMES}}; do
   tmux set-option -p -t "${PANES[$i]}" @model "${MODELS[$i]}"
   tmux set-option -p -t "${PANES[$i]}" @held "${HELD[$i]}"
 done
-stop_if_signalled
 
 # Complete: a launch from inside the old fleet gets SIGHUP when it goes, and must not undo or stop now.
-trap - EXIT INT TERM
 trap '' HUP
+trap - EXIT INT TERM
+stop_if_signalled
 
 # The monitor reads each provider's own session log, so it needs the pane ids and
 # the session ids handed out above — neither exists before the panes do.
