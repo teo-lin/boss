@@ -38,6 +38,9 @@ roles.yml: role TESTER: field "provider": expected text, got number 5
 
 A new field means adding it to the schema in `config.mjs`.
 
+A `#` line indented inside a `prompt: |` block is prompt text, not a comment: it is sent to the
+agent. Put comments outside the block, at the indent of `prompt:` or less.
+
 ## Provider
 
 `provider: <name>.<model>` — **one value, one pane**. `<name>` is a key in `providers.yml`,

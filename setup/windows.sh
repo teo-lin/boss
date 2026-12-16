@@ -108,6 +108,7 @@ if ! command -v npm >/dev/null 2>&1; then
   warn "reinstall node from nodejs.org with npm included, then re-run this script."
   exit 1
 fi
+warn_old_node
 install_node_deps "$DIR" || exit 1
 
 if [ -z "$MINIMAL" ]; then

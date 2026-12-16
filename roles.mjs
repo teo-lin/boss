@@ -10,16 +10,17 @@ const STAND_DOWN =
 const file = process.argv[2]
 if (!file) {
   console.error('usage: roles.mjs <roles.yml> [providers.yml]')
-  process.exit(1)
+  process.exit(2)
 }
 
+// Exit 2 tells fleet.sh the reason is already on stderr.
 let fleet
 try {
   fleet = loadFleet(file, process.argv[3] || undefined)
 } catch (e) {
   if (!(e instanceof ConfigError)) throw e
   console.error(e.message)
-  process.exit(1)
+  process.exit(2)
 }
 
 // Fields split on US, not tab: zsh's `read` collapses runs of IFS whitespace, so an empty field would shift every later one.

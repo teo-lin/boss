@@ -47,7 +47,17 @@ const PROVIDER_NAME = /^[A-Za-z_][\w-]*$/
 
 const fail = (lines) => { throw new ConfigError([lines].flat().join('\n')) }
 
-function readYaml(path, missingHint = '') {
+// The entry a syntax error sits in, found by scanning up from its line: the role's `- name:` or the top-level key.
+function entryNear(lines, line, kind) {
+  for (let i = Math.min(line, lines.length) - 1; i >= 0; i--) {
+    const m = kind === 'role' ? lines[i].match(/^\s*-\s*name:\s*([^#]+?)\s*$/) : lines[i].match(/^([^\s#-][^:#]*):\s*(#.*)?$/)
+    if (m) return kind === 'role' ? `role ${m[1]}` : `${kind} "${m[1]}"`
+    if (kind === 'role' && /^roles:/.test(lines[i])) return null
+  }
+  return null
+}
+
+function readYaml(path, kind, missingHint = '') {
   let src
   try {
     src = readFileSync(path, 'utf8')
@@ -56,14 +66,21 @@ function readYaml(path, missingHint = '') {
     throw e
   }
   const doc = parseDocument(src)
-  if (doc.errors.length) fail(doc.errors.map((e) => `${basename(path)}: ${e.message.trimEnd()}`))
+  if (doc.errors.length) {
+    // Only the first: one broken bracket makes the parser report several follow-on errors.
+    const e = doc.errors[0]
+    const { line, col } = e.linePos?.[0] ?? {}
+    const entry = line ? entryNear(src.split(/\r?\n/), line, kind) : null
+    const reason = e.message.split('\n')[0].replace(/ at line \d+, column \d+:?$/, '')
+    fail(`${basename(path)}: ${line ? `line ${line}, column ${col}: ` : ''}${entry ? `${entry}: ` : ''}${reason}`)
+  }
   return doc.toJS()
 }
 
 function shown(v) {
   if (v === undefined) return 'nothing (the field is missing)'
   if (v === null) return 'an empty value'
-  if (Array.isArray(v)) return 'a list'
+  if (Array.isArray(v)) return v.length ? 'a list' : 'an empty list'
   if (typeof v === 'object') return 'a mapping'
   if (typeof v === 'string') return v === '' ? 'empty text' : JSON.stringify(v.length > 60 ? `${v.slice(0, 57)}...` : v)
   return `${typeof v} ${v}`
@@ -82,7 +99,10 @@ function keysAt(schema, path) {
 function expectedOf(issue) {
   switch (issue.code) {
     case 'invalid_type': return TYPE_WORDS[issue.expected] ?? issue.expected
-    case 'too_small': return issue.origin === 'array' ? `a list with at least ${issue.minimum} item` : 'non-empty text'
+    case 'too_small':
+      if (issue.origin === 'array') return `a list with at least ${issue.minimum} item`
+      if (issue.origin === 'number') return issue.minimum === 0 ? 'a non-negative number' : `a number of at least ${issue.minimum}`
+      return 'non-empty text'
     case 'too_big': return `at most ${issue.maximum}`
     case 'invalid_value': return `one of ${issue.values.join(', ')}`
     default: return issue.message
@@ -117,7 +137,7 @@ const keyLabel = (kind) => (path) => (path.length ? [`${kind} "${path[0]}"`, pat
 
 export function loadProviders(path) {
   const file = basename(path)
-  const providers = check(ProvidersFile, readYaml(path, ' — the provider registry roles.yml selects from'), file, keyLabel('provider'))
+  const providers = check(ProvidersFile, readYaml(path, 'provider', ' — the provider registry roles.yml selects from'), file, keyLabel('provider'))
   const bad = Object.keys(providers).filter((n) => !PROVIDER_NAME.test(n))
   if (bad.length) fail(bad.map((n) => `${file}: provider "${n}": name must be letters, digits, _ or - (a dot separates provider from model)`))
   for (const [name, p] of Object.entries(providers)) p.name = name
@@ -125,7 +145,7 @@ export function loadProviders(path) {
 }
 
 export function loadPrices(path) {
-  return check(PricesFile, readYaml(path) ?? {}, basename(path), keyLabel('price'))
+  return check(PricesFile, readYaml(path, 'price') ?? {}, basename(path), keyLabel('price'))
 }
 
 // Paths live in .env; roles.yml only names the variable, and fleet.sh sources .env first.
@@ -157,7 +177,7 @@ function resolveProvider(spec, roleName, providers, file) {
 // Everything fleet.sh needs, validated and resolved: paths expanded, each role bound to one provider and model.
 export function loadFleet(rolesPath, providersPath = join(dirname(rolesPath), 'providers.yml'), env = process.env) {
   const file = basename(rolesPath)
-  const cfg = check(RolesFile, readYaml(rolesPath), file, roleLabel)
+  const cfg = check(RolesFile, readYaml(rolesPath, 'role'), file, roleLabel)
   const repo = expandPath(cfg.repo, 'repo', file, env)
   const config_dir = expandPath(cfg.config_dir, 'config_dir', file, env)
   const providers = loadProviders(providersPath)

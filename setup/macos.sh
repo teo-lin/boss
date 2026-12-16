@@ -90,6 +90,7 @@ if [ -n "$MISSING" ]; then
 fi
 
 step "npm packages (yaml, zod)"
+warn_old_node
 install_node_deps "$DIR" || exit 1
 
 step "The fleet command"

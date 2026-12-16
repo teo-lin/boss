@@ -96,7 +96,7 @@ test('tools given as a list says text was expected', () => {
 
 test('a missing or empty top-level field is named', () => {
   fails({ roles: ROLES.replace('config_dir: /cfg\n', '') }, /^roles\.yml: field "config_dir": expected text, got nothing/m)
-  fails({ roles: ROLES.replace(/roles:[^]*/, 'roles: []\n') }, /^roles\.yml: field "roles": expected a list with at least 1 item, got a list$/m)
+  fails({ roles: ROLES.replace(/roles:[^]*/, 'roles: []\n') }, /^roles\.yml: field "roles": expected a list with at least 1 item, got an empty list$/m)
   fails({ roles: '' }, /^roles\.yml: the whole file: expected a mapping, got an empty value$/m)
 })
 
@@ -136,9 +136,12 @@ test('a provider called like an Object method is still unknown', () => {
   fails({ roles: ROLES.replace('provider: bot', 'provider: constructor') }, /wants provider "constructor"/)
 })
 
-test('a YAML syntax error and a duplicate key name the file and line', () => {
-  fails({ roles: ROLES.replace('repo: .', 'repo: [.') }, /^roles\.yml: .*line \d+/m)
-  fails({ roles: ROLES.replace('    prompt', '    name: AGAIN\n    prompt') }, /^roles\.yml: Map keys must be unique at line 6/m)
+test('a YAML syntax error or a duplicate key is one message with file, line, column and entry', () => {
+  const one = (opts, load, message) => assert.throws(load(opts), (e) => { assert.equal(e.message, message); return true })
+  const roles = (opts) => () => loadFleet(files(opts), undefined, {})
+  assert.throws(roles({ roles: ROLES.replace('repo: .', 'repo: [.') }), (e) => /^roles\.yml: line \d+, column \d+: [^\n]+$/.test(e.message))
+  one({ roles: ROLES.replace('    prompt', '    name: AGAIN\n    prompt') }, roles, 'roles.yml: line 6, column 5: role DEV: Map keys must be unique')
+  one({ providers: PROVIDERS.replace('  bin: bot', '  bin: bot\n  bin: other') }, roles, 'providers.yml: line 3, column 3: provider "bot": Map keys must be unique')
 })
 
 test('an unset variable in a path is named', () => {
@@ -157,11 +160,13 @@ test('a malformed price is named instead of turning spend into NaN', () => {
   assert.throws(() => loadPrices(p), { message: 'prices.yml: price "claude.opus": field "output": expected a number, got "25 USD"' })
   writeFileSync(p, 'claude.opus:\n  input: 5\n')
   assert.throws(() => loadPrices(p), /price "claude\.opus": field "cache_write": expected a number, got nothing/)
+  writeFileSync(p, 'claude.opus:\n  input: -5\n  cache_write: 6.25\n  cache_read: 0.5\n  output: 25\n')
+  assert.throws(() => loadPrices(p), { message: 'prices.yml: price "claude.opus": field "input": expected a non-negative number, got number -5' })
 })
 
-test('roles.mjs prints the named error and no records', () => {
+test('roles.mjs prints the named error and no records, and exits 2 so fleet.sh adds nothing', () => {
   const r = spawnSync(process.execPath, [join(HERE, 'roles.mjs'), files({ roles: ROLES.replace('prompt:', 'promt:') })], { encoding: 'utf8' })
-  assert.equal(r.status, 1)
+  assert.equal(r.status, 2)
   assert.equal(r.stdout, '')
   assert.match(r.stderr, /role DEV: unknown field "promt"/)
 })
