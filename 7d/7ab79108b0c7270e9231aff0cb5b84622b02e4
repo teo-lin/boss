@@ -1,0 +1,65 @@
+gate/service.mjs
+  s_f58c0d0d350d46::t_92678f23212f79 168
+  s_f58c0d0d350d46::t_93249b6245f726 640
+  s_f58c0d0d350d46::t_ec40b1e7169696 393
+  s_f58c0d0d350d46::t_dd6839cb17bd7f 434-435,437-441,447
+  s_f58c0d0d350d46::t_b59d471f39970e 383
+  s_f58c0d0d350d46::t_a1a73cfb9d608f 4-6,8,10
+  s_f58c0d0d350d46::t_b33760fec1077d 411-412
+  s_f58c0d0d350d46::t_8eb9f4a84b19c6 120-135,144,147,149-162,165-167,172,174,178-180,184-194,201,205,214-217,219,224
+  s_f58c0d0d350d46::t_5d8d986db76d2e 136-143
+  s_f58c0d0d350d46::t_31709176edab8e 362
+  s_f58c0d0d350d46::t_1921afd1a45eb3 550-551
+  s_f58c0d0d350d46::t_659ea5fb3e550d 604-605,609,615,619
+  s_f58c0d0d350d46::t_9437b04f1eba6d 183
+  s_f58c0d0d350d46::t_721d9dc01b8c33 354-361,363-371,381-382,389-392,394-405
+  s_f58c0d0d350d46::t_f672949afe34b4 145-146,148
+  s_f58c0d0d350d46::t_5fecd141eede2f 218,220-222
+  s_f58c0d0d350d46::t_32ec75bb46ff4f 445,448
+  s_f58c0d0d350d46::t_5b18b6275f0b79 471,484
+  s_f58c0d0d350d46::t_f5d33efee4a8b7 560-563,566,568-569,573-590
+  s_f58c0d0d350d46::t_2f570457b8b6a5 223
+  s_f58c0d0d350d46::t_6edd353eda3da4 406
+  s_f58c0d0d350d46::t_44c4983f0fe96f 591
+gate/acp.test.mjs
+  s_f58c0d0d350d46::t_d835041216352e 2,7,12-31
+PLAN.md
+  s_f58c0d0d350d46::t_39a14e4b2dde84 1559
+  s_f58c0d0d350d46::t_e99191b5b1be6d 1564
+  s_f58c0d0d350d46::t_af14a0b1731dc9 1569-1570
+  s_f58c0d0d350d46::t_00378b7a77b9cf 1574
+  s_f58c0d0d350d46::t_1e211cb2ed02d6 1572-1573
+  s_f58c0d0d350d46::t_c642f32180fd8e 1556
+  s_f58c0d0d350d46::t_70bf1585ec6ab4 1568
+gate/service.test.mjs
+  s_f58c0d0d350d46::t_5b222fbb42cb59 460,462
+  s_f58c0d0d350d46::t_e223b64240f92b 396-397,400,402,406,408-419,428-459,461,463-464,558
+  s_f58c0d0d350d46::t_dbf313683e0338 304-384
+  s_f58c0d0d350d46::t_157594b7be0acd 521-523,528-557
+  s_f58c0d0d350d46::t_e2d335e903a4e0 13
+  s_f58c0d0d350d46::t_98ea387acae4c4 46-47,51
+  s_f58c0d0d350d46::t_c9fef0cb4f962e 96
+  s_f58c0d0d350d46::t_15748b3689cf69 559
+gate/acp.mjs
+  s_f58c0d0d350d46::t_38e2895347f8ab 62
+  s_f58c0d0d350d46::t_b544652016fb6d 78
+  s_f58c0d0d350d46::t_9a94fe805b6967 66
+  s_f58c0d0d350d46::t_d08cb983d19cc4 17-47,49-50,52-53,56-57,59-61
+  s_f58c0d0d350d46::t_90ac4a77310015 48,51,54-55,58
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "7d7ab79108b0c7270e9231aff0cb5b84622b02e4",
+  "prompts": {},
+  "sessions": {
+    "s_f58c0d0d350d46": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "b586cf46-75de-4fd7-a017-c2ba9e0fa67e",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "teolin <85103697+teo-lin@users.noreply.github.com>"
+    }
+  }
+}
