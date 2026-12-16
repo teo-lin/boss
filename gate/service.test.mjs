@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { POLICY } from './gate.mjs'
-import { anchor, close, dispatch, load, logPath, merge, record, reopen, start, status } from './service.mjs'
+import { anchor, close, confirmAnchor, dispatch, load, logPath, merge, reap, record, reopen, start, status } from './service.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const FAKE = join(HERE, '..', 'qualify', 'fake-acp-agent.mjs')
@@ -43,12 +43,12 @@ const exited = (child) => new Promise((res) => (child.exitCode !== null || child
 const alive = (pid) => { try { process.kill(pid, 0); return true } catch { return false } }
 
 // A worker that ignores SIGTERM and stdin, with a child that ignores SIGTERM too; argv[2] gets the child's PID.
-function stubborn() {
-  const script = join(root, 'stubborn.cjs')
+function stubborn(detached = false) {
+  const script = join(root, detached ? 'stubborn-detached.cjs' : 'stubborn.cjs')
   writeFileSync(script, [
     "const { spawn } = require('node:child_process')",
     "process.on('SIGTERM', () => {})",
-    "const c = spawn(process.execPath, ['-e', \"process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)\"], { stdio: 'ignore' })",
+    `const c = spawn(process.execPath, ['-e', "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)"], { stdio: 'ignore', detached: ${detached} })`,
     "require('node:fs').writeFileSync(process.argv[2], String(c.pid))",
     'setInterval(() => {}, 1000)',
   ].join('\n'))
@@ -93,6 +93,7 @@ function project(name) {
 }
 const ctx = (p) => ({ repo: p.repo, ticket: p.ticket, bdArgs: BD })
 const begin = (p, policy) => start({ ...ctx(p), branch: 'work', criteria: CRITERIA, policy })
+const logged = (p, action) => load(ctx(p)).records.filter((r) => r.action === action)
 
 // --- the fake harness: one process per assignment ------------------------------------
 let replies = 0
@@ -300,6 +301,87 @@ test('a worker left running by a crashed afox is stopped by the next dispatch (P
   assert.deepEqual(readdirSync(dir).filter((n) => n.includes('.worker-')), [])
 })
 
+// A dispatch in another process whose worker is the stubborn script; agent[2] gets the worker child's PID.
+async function backgroundDispatch(p, agent) {
+  const helper = join(root, `dispatch-helper-${p.ticket}.mjs`)
+  writeFileSync(helper, `import { dispatch } from ${JSON.stringify(SERVICE)}\nawait dispatch({ ...${JSON.stringify(ctx(p))}, agent: ${JSON.stringify(agent)}, timeoutMs: 600000 })\n`)
+  const proc = spawn(process.execPath, [helper], { stdio: 'ignore' })
+  const dir = dirname(logPath(p.repo, p.ticket))
+  const name = await until(() => readdirSync(dir).find((n) => n.includes('.worker-') && n.endsWith('.json')), 20_000, 'the worker PID file')
+  const file = join(dir, name)
+  const pid = JSON.parse(readFileSync(file, 'utf8')).pid
+  const child = Number(await until(() => existsSync(agent[2]) && readFileSync(agent[2], 'utf8'), 10_000, 'the child PID file'))
+  return { proc, pid, child, file }
+}
+
+test('a dispatch never stops the worker of another dispatch that is still running (POSIX)', { skip: skip || (process.platform === 'win32' && 'POSIX only') }, async () => {
+  const p = project('two-dispatches')
+  begin(p)
+  const r1 = p.commit()
+  const { proc, pid, child } = await backgroundDispatch(p, [process.execPath, stubborn(), join(root, 'two-dispatches-child.pid')])
+  const r = await dispatch({ ...ctx(p), agent: worker(handoff(r1)), timeoutMs: 10_000 })
+  assert.deepEqual(r.leftovers, [])
+  assert.equal(r.outcome, 'applied', r.reason)
+  assert.ok(alive(pid) && alive(child), 'the running dispatch keeps its worker')
+  proc.kill('SIGKILL')
+  await exited(proc)
+  assert.deepEqual(reap(ctx(p)), [pid]) // once its afox is gone, it is a leftover
+  await until(() => !alive(pid) && !alive(child), 5_000, 'the worker and its child to stop')
+})
+
+test('reap stops a live recorded PID only if that process started by the recorded time, so a reused PID is spared', { skip: skip || (process.platform === 'win32' && 'POSIX only') }, async () => {
+  const p = project('reused')
+  begin(p)
+  const command = [process.execPath, '-e', 'setInterval(() => {}, 1000)']
+  const proc = spawn(command[0], command.slice(1), { stdio: 'ignore', detached: true })
+  const gone = spawnSync(process.execPath, ['-e', '']).pid
+  const file = join(dirname(logPath(p.repo, p.ticket)), `${p.ticket}.worker-${proc.pid}.json`)
+  const put = (at) => writeFileSync(file, JSON.stringify({ pid: proc.pid, command, assignment: 'ASG-X', at: at.toISOString(), owner: { pid: gone, started: 1000 }, descendants: [] }))
+  put(new Date(Date.now() - 60_000)) // the record is older than the process now holding the PID
+  assert.deepEqual(reap(ctx(p)), [])
+  assert.ok(alive(proc.pid), 'a process that reuses the PID is not stopped')
+  put(new Date())
+  assert.deepEqual(reap(ctx(p)), [proc.pid])
+  await exited(proc)
+})
+
+test('if the worker PID file cannot be written, the worker is stopped and dispatch fails (POSIX)', { skip: skip || (process.platform === 'win32' && 'POSIX permissions') }, async () => {
+  const p = project('no-pid-file')
+  begin(p)
+  assert.equal(record(ctx(p), { type: 'assign', role: 'DEVELOPER', requestId: 'r-1', assignmentId: 'ASG-W1', nonce: 'NONCE-W1' }).ok, true)
+  const dir = dirname(logPath(p.repo, p.ticket))
+  const marker = join(root, 'no-pid-file-child.pid')
+  chmodSync(dir, 0o555)
+  try {
+    await assert.rejects(dispatch({ ...ctx(p), agent: [process.execPath, stubborn(), marker], timeoutMs: 10_000 }), /EACCES/)
+  } finally {
+    chmodSync(dir, 0o755)
+  }
+  const workers = () => sh('ps', ['-A', '-o', 'args='], root).out.split('\n').filter((l) => l.includes(marker))
+  await until(() => workers().length === 0, 5_000, 'no worker left running')
+})
+
+test('a child that detaches from the worker\'s process group is recorded and stopped: after a crash, and after a timeout (POSIX)', { skip: skip || (process.platform === 'win32' && 'POSIX only') }, async () => {
+  const p = project('detached')
+  begin(p)
+  const r1 = p.commit()
+  const { proc, pid, child, file } = await backgroundDispatch(p, [process.execPath, stubborn(true), join(root, 'detached-child.pid')])
+  await until(() => JSON.parse(readFileSync(file, 'utf8')).descendants?.some((d) => d.pid === child), 10_000, 'the detached child in the worker file')
+  proc.kill('SIGKILL')
+  await exited(proc)
+  const r = await dispatch({ ...ctx(p), agent: worker(handoff(r1)), timeoutMs: 10_000 })
+  assert.deepEqual(r.leftovers.sort(), [pid, child].sort())
+  await until(() => !alive(pid) && !alive(child), 5_000, 'the leftover worker and its detached child to stop')
+
+  const q = project('detached-timeout')
+  begin(q)
+  const childFile = join(root, 'detached-timeout-child.pid')
+  const lost = await dispatch({ ...ctx(q), agent: [process.execPath, stubborn(true), childFile], timeoutMs: 3_000, killGraceMs: 500 })
+  assert.equal(lost.outcome, 'lost')
+  const orphan = Number(readFileSync(childFile, 'utf8'))
+  await until(() => !alive(orphan), 5_000, 'the detached child to stop with its worker')
+})
+
 test('a worker whose replies are always malformed is lost after rejectLimit, so the retry limit still blocks', { skip }, async () => {
   const p = project('malformed')
   begin(p, { ...POLICY, rejectLimit: 2, retryLimit: 1 })
@@ -311,32 +393,75 @@ test('a worker whose replies are always malformed is lost after rejectLimit, so 
   assert.match(outcomes[4].reason, /retry limit: develop lost 2 owners/)
 })
 
-test('a close interrupted after resolving the Beads gate, then refused, re-opens the gate', { skip: skip || (process.platform === 'win32' && 'POSIX shell shim') }, async () => {
+// afox dies inside close, between resolving the Beads gate and closing the ticket, and leaves its lock behind.
+async function crashClose(p, beadsGate) {
+  const shim = join(root, 'shim')
+  const realBd = sh('which', ['bd'], root).out
+  mkdirSync(shim, { recursive: true })
+  writeFileSync(join(shim, 'bd'), `#!/bin/sh\nfor a in "$@"; do [ "$a" = close ] && exec sleep 600; done\nexec "${realBd}" "$@"\n`, { mode: 0o755 })
+  const helper = join(root, `close-helper-${p.ticket}.mjs`)
+  writeFileSync(helper, `import { close } from ${JSON.stringify(SERVICE)}\nclose(${JSON.stringify(ctx(p))})\n`)
+  const crashing = spawn(process.execPath, [helper], { env: { ...process.env, PATH: `${shim}:${process.env.PATH}` }, stdio: 'ignore', detached: true })
+  await until(() => issue(beadsGate).status === 'closed', 30_000, 'the interrupted close to resolve the gate')
+  process.kill(-crashing.pid, 'SIGKILL')
+  await exited(crashing)
+  assert.ok(existsSync(`${logPath(p.repo, p.ticket)}.lock`), 'the dead close leaves its lock')
+  return crashing.pid
+}
+
+test('a close interrupted after resolving the Beads gate: status reports it, and the next close takes the stale lock and re-opens the gate', { skip: skip || (process.platform === 'win32' && 'POSIX shell shim') }, async () => {
   const p = project('interrupted')
   const { beadsGate } = begin(p)
   await step(p, handoff(p.commit()), 'test')
   await step(p, verdict('pass'), 'review')
   await step(p, findings(), 'closed')
-  const shim = join(root, 'shim')
-  mkdirSync(shim)
-  const realBd = sh('which', ['bd'], root).out
-  writeFileSync(join(shim, 'bd'), `#!/bin/sh\nfor a in "$@"; do [ "$a" = close ] && exec sleep 600; done\nexec "${realBd}" "$@"\n`, { mode: 0o755 })
-  const helper = join(root, 'close-helper.mjs')
-  writeFileSync(helper, `import { close } from ${JSON.stringify(SERVICE)}\nclose(${JSON.stringify(ctx(p))})\n`)
-  const crashing = spawn(process.execPath, [helper], { env: { ...process.env, PATH: `${shim}:${process.env.PATH}` }, stdio: 'ignore', detached: true })
-  await until(() => issue(beadsGate).status === 'closed', 30_000, 'the interrupted close to resolve the gate')
-  process.kill(-crashing.pid, 'SIGKILL') // afox dies between resolving the gate and closing the ticket
-  await exited(crashing)
+  const dead = await crashClose(p, beadsGate)
+  assert.match(status(ctx(p)).violation, new RegExp(`afox gate ${beadsGate} was resolved by an interrupted close`))
 
   p.commit() // the branch moves before anyone retries
-  assert.throws(() => close(ctx(p)), /which is gone; remove/)
-  rmSync(`${logPath(p.repo, p.ticket)}.lock`)
   const c = close(ctx(p))
   assert.equal(c.ok, false)
   assert.match(c.reason, new RegExp(`covers revision .*; the afox gate ${beadsGate}, resolved by an interrupted close, was re-opened`))
   assert.equal(issue(beadsGate).status, 'open')
   assert.equal(beads(['close', p.ticket], false).ok, false)
   assert.equal(status(ctx(p)).violation, null)
+  assert.equal(logged(p, 'lock-takeover')[0].from.pid, dead)
+  assert.equal(logged(p, 'reopen-gate')[0].gate, beadsGate)
+  assert.ok(!existsSync(`${logPath(p.repo, p.ticket)}.lock`))
+})
+
+test('after an interrupted close, any next gate command re-opens the Beads gate, not only close', { skip: skip || (process.platform === 'win32' && 'POSIX shell shim') }, async () => {
+  const p = project('interrupted-any')
+  const { beadsGate } = begin(p)
+  await step(p, handoff(p.commit()), 'test')
+  await step(p, verdict('pass'), 'review')
+  await step(p, findings(), 'closed')
+
+  await crashClose(p, beadsGate)
+  assert.equal((await dispatch({ ...ctx(p), agent: worker('unused'), timeoutMs: 10_000 })).outcome, 'closed')
+  assert.equal(issue(beadsGate).status, 'open')
+  assert.equal(beads(['close', p.ticket], false).ok, false)
+
+  await crashClose(p, beadsGate)
+  assert.equal(merge({ ...ctx(p), into: 'main' }).ok, true) // merge needs no close
+  assert.equal(issue(beadsGate).status, 'open')
+  assert.equal(logged(p, 'reopen-gate').length, 2)
+  assert.equal(logged(p, 'lock-takeover').length, 2)
+  assert.equal(close(ctx(p)).ok, true)
+  assert.equal(issue(p.ticket).status, 'closed')
+})
+
+test('a lock whose holder is gone, or whose PID now runs another process, is taken over and logged', { skip }, async () => {
+  const p = project('stale-lock')
+  begin(p)
+  const lockFile = `${logPath(p.repo, p.ticket)}.lock`
+  const gone = spawnSync(process.execPath, ['-e', '']).pid
+  writeFileSync(lockFile, String(gone)) // the old format: a PID only
+  record(ctx(p), { type: 'unblock' })
+  writeFileSync(lockFile, `${process.pid} 1000`) // a live PID that started at another time: a reused PID
+  record(ctx(p), { type: 'unblock' })
+  assert.deepEqual(logged(p, 'lock-takeover').map((r) => r.from), [{ pid: gone, started: null }, { pid: process.pid, started: 1000 }])
+  assert.ok(!existsSync(lockFile))
 })
 
 test('the gate key: refused when others can read it, empty, missing or changed', { skip }, async () => {
@@ -393,9 +518,43 @@ test('the log is hash-chained, keyed and anchored in Beads: edits, forgeries and
   assert.throws(() => close(ctx(p)), /1 line after the head anchored in Beads/)
   assert.throws(() => merge({ ...ctx(p), into: 'main' }), /1 line after the head anchored in Beads/)
   assert.throws(() => record(ctx(p), { type: 'unblock' }), /1 line after the head anchored in Beads/)
-  assert.equal(anchor(ctx(p)).seq, lines.length)
+  assert.throws(() => anchor(ctx(p)), /needs the hash of the checked line and who confirmed it/)
+  assert.equal(status(ctx(p)).unanchored, 1)
+  assert.equal(anchor(ctx(p), { hash: st.unanchoredLine.hash, confirmedBy: 'gate test' }).seq, lines.length)
   assert.equal(status(ctx(p)).unanchored, 0)
   assert.match(close(ctx(p)).reason, /phase test/)
+})
+
+test('anchor shows the unanchored line and needs the operator: a terminal answer, or --yes; who confirmed is logged', { skip }, async () => {
+  const p = project('anchor')
+  begin(p)
+  const file = logPath(p.repo, p.ticket)
+  const forge = (action) => {
+    const prev = JSON.parse(readFileSync(file, 'utf8').trimEnd().split('\n').at(-1))
+    const line = { seq: prev.seq + 1, prev: prev.hash, at: new Date().toISOString(), kind: 'action', action }
+    appendFileSync(file, JSON.stringify({ ...line, hash: createHmac('sha256', readFileSync(process.env.AFOX_GATE_KEY_FILE, 'utf8').trim()).update(JSON.stringify(line)).digest('hex') }) + '\n')
+  }
+  const cli = (...flags) => sh(process.execPath, [SERVICE, 'anchor', '--repo', p.repo, '--ticket', p.ticket, '--bd-arg', '--sandbox', ...flags], root, false)
+  forge('forged-1')
+  const noTty = cli()
+  assert.equal(noTty.ok, false)
+  assert.match(noTty.err, /on a terminal; without one, check the line with status and pass --yes/)
+  assert.equal(status(ctx(p)).unanchored, 1)
+
+  let asked = ''
+  const no = await confirmAnchor(ctx(p), { tty: true, ask: async (q) => { asked = q; return 'n' } })
+  assert.equal(no.ok, false)
+  assert.match(asked, /"action": "forged-1"[\s\S]*Anchor it\? \[y\/N\]/)
+  assert.equal(status(ctx(p)).unanchored, 1)
+  const yes = await confirmAnchor(ctx(p), { tty: true, ask: async () => 'y' })
+  assert.equal(yes.ok, true)
+  assert.match(logged(p, 'anchor').at(-1).confirmedBy, /\(terminal\)$/)
+
+  forge('forged-2')
+  const withYes = cli('--yes')
+  assert.equal(withYes.ok, true, withYes.err)
+  assert.match(logged(p, 'anchor').at(-1).confirmedBy, /\(--yes\)$/)
+  assert.equal(status(ctx(p)).unanchored, 0)
 })
 
 test('start: one gate per ticket, even with two starts at once or a lost log', { skip }, async () => {
