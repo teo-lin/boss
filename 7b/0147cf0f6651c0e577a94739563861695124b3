@@ -1,0 +1,28 @@
+PLAN.md
+  s_f58c0d0d350d46::t_d1fb7f5be2027d 1023
+  s_f58c0d0d350d46::t_138c9482e40aee 1087
+  s_f58c0d0d350d46::t_3ebb7393a5f59e 1063,1065-1066
+  s_f58c0d0d350d46::t_cf2e14c3555fdd 1067,1122
+  s_f58c0d0d350d46::t_e2680a5e271804 1009
+  s_f58c0d0d350d46::t_073f44aa2e0c23 1125
+  s_f58c0d0d350d46::t_f3e8376ebb521f 1012,1120
+  s_f58c0d0d350d46::t_25ede73bd950ad 1723
+gate/service.test.mjs
+  s_f58c0d0d350d46::t_6b93b5811aa040 722-739
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "7b0147cf0f6651c0e577a94739563861695124b3",
+  "prompts": {},
+  "sessions": {
+    "s_f58c0d0d350d46": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "b586cf46-75de-4fd7-a017-c2ba9e0fa67e",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "teolin <85103697+teo-lin@users.noreply.github.com>"
+    }
+  }
+}
