@@ -970,6 +970,53 @@ If Kandev's record still files output under the wrong turn with no truncation, t
 - **Goose still has to be shown to produce such output.** Run (a) saw nothing from Goose after its cancelled response. However, the 5 December prompt involved a Kandev tool call, and a tool call finishing after the cancel is the most likely source. Runs (b) and (c) decide it.
 - **Consequence under the decision rule:** Kandev's turn records can't serve as gate evidence until this is fixed upstream. Reply matching by nonce and assignment ID (section 3) is mandatory, not optional.
 
+### Bookshelf runs (b) and (c) (16 December 2026)
+
+`qualify/kandev-bookshelf.mjs` runs the bookshelf sequence through Kandev with real Goose. `qualify/acp-recorder.mjs` stands in as the `goose` on Kandev's PATH and logs every ACP line with its time. A recorder in front of Ollama logs each request's token count. Run `bt` is run (b) with a P2 that first calls a Kandev task tool, the shape of the 5 December instruction.
+
+- **Setup:** macOS arm64, Kandev v0.109.0 (release archive, checksum verified), Goose 1.63.0, `qwen3.5:9b` on Ollama 0.40.22 (MLX runner, context setting 16,384), throwaway Kandev home and Goose profile, `GOOSE_MODE=auto`.
+- **Precondition:** Kandev lists `goose-acp` only if `goose acp --help` on its PATH prints "Run goose as an ACP agent". Kandev's source sets a 5 s limit for that check (`commandCheckTimeout` in `detect.go`). The script runs the same check with Kandev's isolated HOME and environment, answers `--help` without the recorder, and waits up to 60 s for discovery. A later tester run got "no Goose profile"; the cause is not established.
+- **What these runs test:** whether Goose sends content on the wire after its `cancelled` reply. They do not test Kandev's misfiling; the model-free test covers that. With the wait and the stop and resume in between, Kandev can file late output in a separate turn. The fake-agent self-test showed this: three late chunks, none in P2's turn.
+- **Verdict rule, from the wire only:**
+  - INVALID unless a `cancelled` reply follows the cancel.
+  - LATE OUTPUT SEEN if content goes out after that reply: between turns, as an update to a tool call P1 started, or tagged as P1 output.
+  - SUSPECT if P2's reply is not exactly the requested nonce line. Untagged stale text after P2 can only be caught this way, so the P2 content is saved for a manual check.
+  - Otherwise NOT SEEN.
+- **Self-test:** `--self-test` uses the fake agent and no model. It reports LATE OUTPUT SEEN for late output before and after P2, SUSPECT for a stale answer to P2, and NOT SEEN for a clean agent.
+- **Model-free test on v0.109.0:** same result as v0.106.0, also in a repeat with Kandev's HOME isolated. `live-late`, `live-late-tool`, `resume-late` and `resume-late-unsaved` still file P1 output under P2's turn. The Kandev bug is not fixed.
+
+| Run | Counted repetitions: cancel point | Verdict | Goose's own order |
+|---|---|---|---|
+| (b) resume, `bt` included | 5: once during thinking, three times during a running `sleep 40` shell call, once during the answer. One P2 really called `list_tasks_kandev`; in the other `bt` repetition the model answered at once | NOT SEEN 4, SUSPECT 1 (`bt-answer-1`) | Right: the interrupted tool result is stored before the `cancelled` reply |
+| (c) fresh session | 2: once during thinking, once during a running shell call | NOT SEEN, 2 of 2 | Right |
+
+**The SUSPECT repetition, checked by hand:** in `bt-answer-1`, P2's reply held P2's own tool work before the nonce line. That was a failed `list_tasks_kandev` call, a `list_workflows_kandev` call, a second `list_tasks_kandev` call (all new tool-call IDs), and two sentences about listing tasks. None of it was P1 content. In the 6 other counted repetitions the reply was exactly the nonce line.
+
+**Not counted:**
+
+- **Two INVALID repetitions:** run2 `b-answer-2` and run3 `c-answer-4`. Goose ended P1 with `Ollama stream stalled: no data received for 120s` 125 ms and 88 ms before the cancel.
+- **Two repetitions with no result file:**
+  - run2 `b-tool-3`: the same stall ended P1 at 12:07Z, before any cancel. The run was stopped there.
+  - run4 `b-answer-3`: stopped at about 13:00Z for memory pressure.
+- **run1:** aborted after its first repetition, because the Ollama recorder did not yet stop cancelled generations.
+- **Inferred, not observed:** the model was probably writing a large tool call while it streamed nothing. No tool call appeared on the wire before any stall.
+
+**Result: not reproduced.** In 7 real mid-turn cancels Goose sent no content after its `cancelled` reply, only session info, usage, config and command updates. Kandev's P2 turns held only P2's content. Goose did not produce the late output that Kandev's bug needs.
+
+- **Limits:**
+  - one 9B model;
+  - 7 repetitions;
+  - late output was watched for 10 s after the cancel before the stop, and then until P2;
+  - only the ACP channel was recorded. Kandev's MCP tool calls go over HTTP and were not seen.
+- **Kandev's turn records still can't serve as gate evidence.** The bug is real, and any harness or version that sends late output triggers it. Nonce and assignment matching stays mandatory.
+- **Goose with Kandev sends 22,731 to 24,385 prompt tokens per request** (64 tools, 47 of them Kandev's). The MLX runner processed the whole prompt above the 16k setting, with no truncation logged. A runner that truncates at 4,096 or 8,192 tokens would cut most of it. That fits the 5 December context explanation, but these runs do not prove it.
+- **Goose ends a turn when the model streams nothing for 120 s** (`Ollama stream stalled`).
+- **A fresh Kandev session on the same task** gets a note about earlier sessions, not their conversation.
+- **Isolation:** runs 1 to 4 gave Kandev the real HOME, so it also listed `devin-acp` from `~/.local/bin`; Devin was not used.
+  - The bookshelf test now gives Kandev a throwaway HOME on macOS and Linux, so git under Kandev has no global identity.
+  - The attribution and API coverage tests keep the real HOME; the isolation is opt-in in `kandev-lib.mjs`.
+- **Not run:** a stronger model. The work stopped because of memory pressure on the 16 GB Mac. The 9B runner used 7.1 GiB, with a peak of about 10.7 GiB. Observed, but not saved to a file: `sysctl vm.swapusage` showed 12.2 GB of swap in use right after the stop.
+
 ### Session controls through the API (7 December 2026)
 
 `qualify/kandev-api-coverage.mjs` exercises every session control afox needs against Kandev v0.106.0 and the scripted agent. All 11 controls work through the WebSocket API. Five have behaviour afox must design around.
@@ -1074,6 +1121,7 @@ The MARKET REVIEW's decision stands: compare before writing a coordinator. M0 co
 
 1. **The bookshelf test.** After a cancelled turn and a resume, Kandev recorded the cancelled prompt's answer under the new turn's ID. This test finds out whose fault that is.
    - **Status on 2026-12-07:** run (a) is done. Goose without Kandev answered correctly in all three repetitions, and stored its messages in the right order ([bookshelf follow-up](#bookshelf-follow-up-7-december-2026)). A model-free test then showed that Kandev files output arriving between turns under the next turn ([model-free attribution test](#model-free-attribution-test-7-december-2026)). Runs (b) and (c) remain, to show whether Goose produces such output.
+   - **Status on 2026-12-16:** runs (b) and (c) are done ([results](#bookshelf-runs-b-and-c-16-december-2026)). In 7 real mid-turn cancels Goose sent no content after its cancelled reply, so the mismatch was not reproduced (one 9B model, see the limits there). The Kandev bug remains in v0.109.0, so Kandev's turn records are still not gate evidence.
    - **Sequence:** send a long prompt, cancel it mid-turn, stop the session, and resume the same native session. Then send a short assignment that asks the worker to reply with a nonce and the assignment ID only.
    - **Runs:**
      - (a) directly against `goose acp`, without Kandev;
