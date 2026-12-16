@@ -374,12 +374,12 @@ function readWorker(path) {
 // The same process: alive, with the recorded start value and command.
 const same = (pid, started, command) => Boolean(pid) && started != null && alive(pid) && startedAt(pid) === started && runs(pid, command)
 
-// A dead leader's POSIX group can only hold its own orphans.
-function stopIfOurs(pid, started, command) {
-  if (!pid || started == null) return false
-  if (!alive(pid)) { if (process.platform !== 'win32') stopTree(pid); return false }
+// Never a group kill for a dead PID: once reused, its group can hold anyone's processes. A live, checked leader's group is its own.
+function stopIfOurs(pid, started, command, { leader = false } = {}) {
   if (!same(pid, started, command)) return false
-  stopProcess(pid)
+  if (leader) stopProcess(pid)
+  else if (process.platform === 'win32') stopTree(pid)
+  else { try { process.kill(pid, 'SIGKILL') } catch {} }
   return true
 }
 
@@ -395,20 +395,24 @@ export function reap(ctx) {
     const { w, reason } = readWorker(path)
     if (!w) { renameSync(path, `${path}.refused`); refused.push({ file: `${path}.refused`, reason }); continue }
     if (w.owner?.pid && running(w.owner.pid, w.owner.started)) continue // its dispatch is still running
-    if (stopIfOurs(w.pid, w.started, w.command)) stopped.push(w.pid)
-    for (const d of w.descendants ?? []) if (stopIfOurs(d.pid, d.started, d.args)) stopped.push(d.pid)
+    const leaderStopped = stopIfOurs(w.pid, w.started, w.command, { leader: true })
+    if (leaderStopped) stopped.push(w.pid)
+    for (const d of w.descendants ?? []) {
+      if (leaderStopped && d.group === w.pid) continue // went with the leader's group
+      if (stopIfOurs(d.pid, d.started, d.args)) stopped.push(d.pid)
+    }
     unlinkSync(path)
   }
   return { stopped, refused }
 }
 
-// Descendants that left the worker's process group (setsid) escape its group kill; recorded ones are stopped by PID.
+// All descendants: detached ones escape the group kill, and after the leader dies its group is only stopped PID by PID.
 function watchDescendants(w, save) {
   const known = new Set(w.descendants.map((d) => `${d.pid}@${d.started}@${d.args}`))
   const check = () => {
-    const found = descendants(w.pid).filter((d) => d.group !== w.pid)
+    const found = descendants(w.pid)
     const times = startTimes(found.map((d) => d.pid))
-    const add = found.filter((d) => times.has(d.pid) && !known.has(`${d.pid}@${times.get(d.pid)}@${d.args}`)).map((d) => ({ pid: d.pid, started: times.get(d.pid), args: d.args }))
+    const add = found.filter((d) => times.has(d.pid) && !known.has(`${d.pid}@${times.get(d.pid)}@${d.args}`)).map((d) => ({ pid: d.pid, group: d.group, started: times.get(d.pid), args: d.args }))
     if (!add.length) return
     for (const d of add) known.add(`${d.pid}@${d.started}@${d.args}`)
     w.descendants.push(...add)
@@ -442,8 +446,8 @@ export async function dispatch({ repo, ticket, bdArgs = [], agent, timeoutMs, ki
     const r = waiting
       ? record(ctx, { type: 'reassign', assignmentId: waiting, newAssignmentId: assignmentId, nonce })
       : record(ctx, { type: 'assign', role: need.role, requestId: `${need.stage}:c${need.cycle}:${need.revision ?? 'none'}:e${state.events.length}`, assignmentId, nonce })
-    if (!r.ok) return { outcome: 'rejected', reason: r.reason }
-    if (r.blocked) return { outcome: 'blocked', reason: r.state.blocked.reason }
+    if (!r.ok) return { outcome: 'rejected', reason: r.reason, ...reaped }
+    if (r.blocked) return { outcome: 'blocked', reason: r.state.blocked.reason, ...reaped }
     s = r.state
     a = r.assignment
   }

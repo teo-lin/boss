@@ -62,13 +62,17 @@ export const startedAt = (pid) => startTimes([pid]).get(Number(pid)) ?? null
 // Every descendant of pid by parent link, as { pid, group, args }, detached ones included (POSIX; Windows returns none).
 export function descendants(pid, windows = WINDOWS) {
   if (windows) return []
-  const r = spawnSync('ps', ['-A', '-ww', '-o', 'pid=,ppid=,pgid=,args='], { encoding: 'utf8' })
+  return descendantsIn(spawnSync('ps', ['-A', '-ww', '-o', 'pid=,ppid=,pgid=,args='], { encoding: 'utf8' }).stdout, pid)
+}
+
+// A line with no args (a zombie, a kernel thread) still links its children.
+export function descendantsIn(table, pid) {
   const children = new Map()
-  for (const line of String(r.stdout ?? '').split('\n')) {
-    const m = line.trim().match(/^(\d+)\s+(\d+)\s+(\d+)\s(.*)$/)
+  for (const line of String(table ?? '').split('\n')) {
+    const m = line.trim().match(/^(\d+)\s+(\d+)\s+(\d+)(?:\s+(.*))?$/)
     if (!m) continue
     const [child, parent, group] = m.slice(1, 4).map(Number)
-    children.set(parent, [...(children.get(parent) ?? []), { pid: child, group, args: m[4] }])
+    children.set(parent, [...(children.get(parent) ?? []), { pid: child, group, args: m[4] ?? '' }])
   }
   const found = []
   for (const todo = [pid]; todo.length;) for (const c of children.get(todo.pop()) ?? []) { found.push(c); todo.push(c.pid) }

@@ -2,7 +2,12 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { descendants, killCommand, parseProcStat, parseStartTimes, startedAt, startTimeCommand } from './acp.mjs'
+import { descendants, descendantsIn, killCommand, parseProcStat, parseStartTimes, startedAt, startTimeCommand } from './acp.mjs'
+
+test('descendants are found through a parent line that has no args', () => {
+  const table = '  10     1    10 afox-worker\n  11    10    10\n  12    11    12 sleep 600\n  13     1    13 other'
+  assert.deepEqual(descendantsIn(table, 10), [{ pid: 11, group: 10, args: '' }, { pid: 12, group: 12, args: 'sleep 600' }])
+})
 
 test('on Linux, the start value is field 22 of /proc/<pid>/stat, even when the command name holds spaces and parentheses', () => {
   const stat = '4242 (node (worker) x) S 1 4242 4242 0 -1 4194560 1234 0 0 0 10 5 0 0 20 0 11 0 987654 1234567 890 18446744073709551615 1 1 0 0 0 0 0 4096 17663 0 0 0 17 3 0 0 0 0 0'

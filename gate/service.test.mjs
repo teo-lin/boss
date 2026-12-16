@@ -351,6 +351,26 @@ test('reap stops a live recorded PID only if it has the recorded start value, so
   await exited(proc)
 })
 
+test('reap never kills the group of a dead recorded PID, which may now hold anyone\'s processes; a recorded group member is stopped by PID (POSIX)', { skip: skip || (process.platform === 'win32' && 'POSIX only') }, async () => {
+  const p = project('dead-leader')
+  begin(p)
+  const leader = spawn('sh', ['-c', 'sleep 600 >/dev/null 2>&1 & echo $!'], { stdio: ['ignore', 'pipe', 'ignore'], detached: true })
+  let out = ''
+  leader.stdout.on('data', (d) => { out += d })
+  await exited(leader)
+  const member = Number(await until(() => out.trim(), 5_000, 'the member PID'))
+  const started = await until(() => startedAt(member), 5_000, 'the start value')
+  assert.ok(!alive(leader.pid) && alive(member), 'the group outlives its leader')
+  const file = join(dirname(logPath(p.repo, p.ticket)), `${p.ticket}.worker-${leader.pid}.json`)
+  const put = (descendants) => writeFileSync(file, JSON.stringify(signed({ pid: leader.pid, started: 1000, command: ['sh', '-c', 'x'], assignment: 'ASG-X', at: new Date().toISOString(), owner: goneOwner(), descendants })))
+  put([])
+  assert.deepEqual(reap(ctx(p)).stopped, [])
+  assert.ok(alive(member), 'a process in the dead PID\'s group is not stopped')
+  put([{ pid: member, group: leader.pid, started, args: 'sleep 600' }])
+  assert.deepEqual(reap(ctx(p)).stopped, [member])
+  await until(() => !alive(member), 5_000, 'the recorded member to stop')
+})
+
 test('a forged worker file cannot make reap stop an unrelated process: unsigned or badly signed files are refused, and descendants need their command', { skip: skip || (process.platform === 'win32' && 'POSIX only') }, async () => {
   const p = project('forged-worker')
   begin(p)
@@ -438,11 +458,16 @@ test('a worker whose replies are always malformed is lost after rejectLimit, so 
   const p = project('malformed')
   begin(p, { ...POLICY, rejectLimit: 2, retryLimit: 1 })
   const outcomes = []
-  for (let i = 0; i < 5; i++) outcomes.push((await dispatch({ ...ctx(p), agent: worker('always malformed'), timeoutMs: 10_000 })))
+  for (let i = 0; i < 5; i++) {
+    if (i === 4) writeFileSync(join(dirname(logPath(p.repo, p.ticket)), `${p.ticket}.worker-1.json`), '{"pid": 1}') // reported even by the blocking dispatch
+    outcomes.push((await dispatch({ ...ctx(p), agent: worker('always malformed'), timeoutMs: 10_000 })))
+  }
   assert.deepEqual(outcomes.map((o) => o.outcome), ['rejected', 'rejected', 'rejected', 'rejected', 'blocked'])
   assert.equal(outcomes[0].assignment, outcomes[1].assignment)
   assert.notEqual(outcomes[1].assignment, outcomes[2].assignment)
   assert.match(outcomes[4].reason, /retry limit: develop lost 2 owners/)
+  assert.deepEqual(outcomes[4].leftovers, [])
+  assert.equal(outcomes[4].refusedWorkerFiles[0].reason, 'unsigned')
 })
 
 // afox dies inside close, between resolving the Beads gate and closing the ticket, and leaves its lock behind.
