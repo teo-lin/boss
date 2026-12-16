@@ -1,0 +1,22 @@
+fleet.test.mjs
+  s_f58c0d0d350d46::t_be8f2a05b4da3c 38
+  s_f58c0d0d350d46::t_e6c5ce54e9abb4 229-262
+providers.yml
+  s_f58c0d0d350d46::t_94192d21f8adbf 74-75
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "a748e3f55ab40fe3fb1f24c83396e99779cfe53e",
+  "prompts": {},
+  "sessions": {
+    "s_f58c0d0d350d46": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "b586cf46-75de-4fd7-a017-c2ba9e0fa67e",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "teolin <85103697+teo-lin@users.noreply.github.com>"
+    }
+  }
+}
