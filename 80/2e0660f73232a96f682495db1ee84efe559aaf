@@ -1,0 +1,44 @@
+fleet.test.mjs
+  s_f58c0d0d350d46::t_108de6a61314d0 309-319
+  s_f58c0d0d350d46::t_647754b12cf616 427
+  s_f58c0d0d350d46::t_994bfd9e89790a 370-409
+  s_f58c0d0d350d46::t_2c71759222c539 7
+setup/windows.sh
+  s_f58c0d0d350d46::t_acf578e05b54d2 111
+setup/common.sh
+  s_f58c0d0d350d46::t_9927539fd77c74 65-70,77-79
+config.test.mjs
+  s_f58c0d0d350d46::t_a3fd7e6506ba5a 163-164
+  s_f58c0d0d350d46::t_5219414636ecf0 139-144
+  s_f58c0d0d350d46::t_d0d118fe339aea 99
+  s_f58c0d0d350d46::t_90a45a56012838 167,169
+config.mjs
+  s_f58c0d0d350d46::t_e6896b8c834b27 50-60,69-76,83
+  s_f58c0d0d350d46::t_ae2c9c1bc61604 102-105
+  s_f58c0d0d350d46::t_9a59ce12a8e461 140,148,180
+.agents/skills/role/SKILL.md
+  s_f58c0d0d350d46::t_f6ae6e439a0cf4 41-43
+setup/macos.sh
+  s_f58c0d0d350d46::t_aebc35a803cf36 93
+roles.mjs
+  s_f58c0d0d350d46::t_7dd3d0a4c562b3 13,16,23
+fleet.sh
+  s_f58c0d0d350d46::t_7a57753431ae21 130-131
+  s_f58c0d0d350d46::t_8fc37415a5e67a 42
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "802e0660f73232a96f682495db1ee84efe559aaf",
+  "prompts": {},
+  "sessions": {
+    "s_f58c0d0d350d46": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "b586cf46-75de-4fd7-a017-c2ba9e0fa67e",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "teolin <85103697+teo-lin@users.noreply.github.com>"
+    }
+  }
+}
