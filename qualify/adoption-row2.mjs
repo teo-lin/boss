@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Adoption gate row 2 through Kandev: interrupt a worker with a running child process, and restart afox between delivery and acknowledgement.
 
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { randomBytes } from 'node:crypto'
 import { join } from 'node:path'
@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url'
 import { isAlive, parseArgs, startKandev } from './kandev-lib.mjs'
 import { gooseDb, startOllamaRecorder, wireEvents } from './kandev-bookshelf.mjs'
 import {
-  LIVE, connectKandev, ids, kandevReply, killTestChildren, log, ollamaPs, ollamaSnapshot, onSignals, psCommand, registerAgent, removeCodexAuthLink, requireFreeMemory, sendPrompt, sleep,
+  LIVE, RepoRefusal, connectKandev, gitEnvProblem, ids, kandevReply, killTestChildren, log, ollamaPs, ollamaSnapshot, onSignals, psCommand, registerAgent, removeCodexAuthLink, requireFreeMemory, sendPrompt, sleep,
   stripTag, unloadModel, waitFor, waitIdle, wireIdentity, wireReply, wireUsage,
 } from './adoption-lib.mjs'
 
@@ -192,6 +192,8 @@ async function restart(k, ctx, kind) {
 
 async function runAll(args, { outDir: rawOut, home, kinds, parts, port }) {
   mkdirSync(rawOut, { recursive: true })
+  const envProblem = gitEnvProblem()
+  if (envProblem) throw new RepoRefusal(envProblem)
   const outDir = realpathSync(rawOut)
   const wireDir = join(outDir, 'wire')
   mkdirSync(wireDir, { recursive: true })
@@ -249,9 +251,11 @@ async function main() {
   mkdirSync(home, { recursive: true })
 
   if (argv.includes('--self-test')) {
+    const refused = spawnSync(process.execPath, [HERE, '--kandev', args.kandev, '--out-dir', join(args.opt('out-dir'), 'git-env'), '--kandev-home', home, '--kinds', 'fake'], { encoding: 'utf8', env: { ...process.env, GIT_DIR: join(home, 'elsewhere.git') } })
     const results = await runAll(args, { outDir: args.opt('out-dir'), home, kinds: ['fake'], parts: ['interrupt', 'restart'], port })
     const [intr, rst] = results
     const checks = [
+      ['GIT_DIR in the environment: refused in one line, exit 2', refused.status === 2 && refused.stderr.trim().split('\n').length === 1 && /GIT_DIR set/.test(refused.stderr)],
       ['interrupt: turn cancelled', intr?.turnResult?.wireStopReason === 'cancelled'],
       ['interrupt: detached child survives the cancel', intr?.child?.alive?.after10s === true],
       ['interrupt: child outcome after session.stop recorded, and no child left', typeof intr?.child?.alive?.afterStop3s === 'boolean' && !isAlive(intr?.child?.pid)],
@@ -271,5 +275,5 @@ async function main() {
 }
 
 if (process.argv[1] && realpathSync(process.argv[1]) === HERE) {
-  main().then((code) => { process.exitCode = code }).catch((e) => { console.error(e); process.exitCode = 2 })
+  main().then((code) => { process.exitCode = code }).catch((e) => { console.error(e instanceof RepoRefusal ? `adoption-row2: ${e.message}` : e); process.exitCode = 2 })
 }

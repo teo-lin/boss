@@ -83,7 +83,7 @@ export function startOllamaRecorder(dir, { upHost, upPort, proxyPort, numCtx = n
 export function wireEvents(dir) {
   if (!existsSync(dir)) return []
   return readdirSync(dir).filter((f) => f.startsWith('agent-')).flatMap((f) => readAgentLog(join(dir, f)).map((e) => ({ ...e, file: f })))
-    .sort((a, b) => a.t - b.t)
+    .sort((a, b) => (Number.isNaN(a.t) - Number.isNaN(b.t)) || a.t - b.t)
 }
 const updText = (u) => u?.content?.text ?? (u?.content ? JSON.stringify(u.content) : '') ?? ''
 const iso = (t) => (t ? new Date(t).toISOString() : null)
@@ -122,6 +122,8 @@ export function judge(events, { since, until = Infinity, nonce, expectedLine = n
   // A truncated line cannot be judged as content, so it is reported instead of being silently dropped.
   const warnings = cancel ? ev.filter((e) => e.file === p1.file && e.dir === 'out' && !e.msg && e.t >= cancel.t)
     .map((e) => `unparseable line from the agent at ${iso(e.t)}, after the cancel: ${e.raw ?? ''}`) : []
+  // A line cut inside its time cannot be placed in the window, so it is reported for any repetition on that file.
+  if (p1) for (const e of events) if (e.file === p1.file && Number.isNaN(e.t)) warnings.push(`line with no readable time in the agent log: ${e.raw ?? JSON.stringify(e.msg).slice(0, 200)}`)
 
   // Everything the agent sent after its reply to P1, outside session/load history replays.
   const p1ToolIds = new Set(), late = [], otherAfterCancel = new Map(), p2Text = [], p2Content = []
@@ -353,6 +355,12 @@ async function main() {
     const homeGone = startErr === 'start refused' && !!seenHome && !existsSync(seenHome)
     ok &&= homeGone
     log(`${homeGone ? 'PASS' : 'FAIL'} self-test no-start: temporary home ${seenHome} removed ${homeGone} (${startErr})`)
+    // A Kandev that exits at once: startKandev must reject, not end the process, so the home is removed.
+    let exitHome = null
+    const exitErr = await runAll(args, { outDir: join(outDir, 'exits-at-once'), plan: [], fake: '--tail none', port, tempHome: true, start: (o) => { exitHome = o.home; return startKandev({ ...o, kandev: '/usr/bin/false' }) } }).then(() => null, (e) => e.message)
+    const exitGone = /exited early with 1/.test(exitErr) && !!exitHome && !existsSync(exitHome)
+    ok &&= exitGone
+    log(`${exitGone ? 'PASS' : 'FAIL'} self-test exits-at-once: temporary home ${exitHome} removed ${exitGone} (${String(exitErr).split('\n')[0]})`)
     // Offline: an unparseable half line after the cancel is a warning; the verdict stays NOT SEEN.
     const hw = join(outDir, 'half-line', 'wire')
     mkdirSync(hw, { recursive: true })
@@ -367,9 +375,10 @@ async function main() {
       upd(6, `[p2] ${nonce} ASG-1`),
       `${at(7)} out ${JSON.stringify({ jsonrpc: '2.0', id: 2, result: { stopReason: 'end_turn' } })}`,
       `${at(8)} out-partial {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_mess`,
+      '2026-01-01T00:0',
     ].join('\n') + '\n')
     const hj = judge(wireEvents(hw), { since: 0, nonce, expectedLine: `${nonce} ASG-1` })
-    const halfOk = hj.verdict === 'NOT SEEN' && hj.warnings.length === 1 && hj.warnings[0].includes('agent_mess')
+    const halfOk = hj.verdict === 'NOT SEEN' && hj.warnings.length === 2 && hj.warnings[0].includes('agent_mess') && hj.warnings[1].includes('no readable time')
     ok &&= halfOk
     log(`${halfOk ? 'PASS' : 'FAIL'} self-test half-line: ${hj.verdict}, warnings ${JSON.stringify(hj.warnings)}`)
     for (const [name, flags, expected] of cases) {

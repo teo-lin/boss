@@ -2,7 +2,7 @@
 // Adoption gate row 1 through Kandev: a supervisor assigns a ticket, a worker answers, the supervisor corrects and must reject a stale answer.
 
 import { spawnSync } from 'node:child_process'
-import { appendFileSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdirSync, readdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs'
 import { randomBytes } from 'node:crypto'
 import { constants as osConstants } from 'node:os'
 import { join } from 'node:path'
@@ -337,6 +337,11 @@ async function main() {
       ['unmarked refused', /no \.git/.test(disposableProblem(join(repos, 'plain')))], ['fake .git refused', /not the top/.test(disposableProblem(join(repos, 'fake')))],
       ['fake .git in a repo refused', /not the top/.test(disposableProblem(join(outer, 'sub')))], ['failing git remote refused', /"git remote" failed/.test(disposableProblem(join(repos, 'badremote')))],
     ]
+    mkdirSync(join(repos, 'linked'), { recursive: true })
+    symlinkSync(join(repo, '.git'), join(repos, 'linked', '.git'))
+    guard.push(['.git symlink refused', /not a real folder/.test(disposableProblem(join(repos, 'linked')))])
+    process.env.GIT_DIR = join(repo, '.git')
+    try { guard.push(['GIT_DIR set refused', /GIT_DIR set/.test(disposableProblem(join(repos, 'fake')))]) } finally { delete process.env.GIT_DIR }
     // A refusal is one line on stderr, no stack trace, and a non-zero exit.
     const cli = spawnSync(process.execPath, [fileURLToPath(import.meta.url), '--kandev', args.kandev, '--out-dir', join(repos, 'cli-out'), '--kandev-home', kandevHome, '--repo', join(repos, 'fake')], { encoding: 'utf8' })
     guard.push(['refusal is one line', cli.status === 2 && cli.stderr.trim().split('\n').length === 1 && /not the top/.test(cli.stderr)])

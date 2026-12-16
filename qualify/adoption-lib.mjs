@@ -1,7 +1,7 @@
 // Adoption gate plumbing: Goose, Codex and the fake agent as recorded Kandev custom agents; replies matched by nonce, never by turn.
 
 import { spawnSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { constants, homedir } from 'node:os'
 import { randomBytes } from 'node:crypto'
 import { dirname, join } from 'node:path'
@@ -85,7 +85,18 @@ export function initDisposableRepo(dir) {
   return dir
 }
 
+// Kandev and the agents inherit the environment, so these would point their git commands at another repository.
+const GIT_REDIRECTS = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE']
+export function gitEnvProblem(env = process.env) {
+  const set = GIT_REDIRECTS.filter((n) => env[n] !== undefined)
+  return set.length ? `${set.join(', ')} set in the environment; unset it before running agents` : null
+}
+
 export function disposableProblem(repo) {
+  const envProblem = gitEnvProblem()
+  if (envProblem) return envProblem
+  const dotGit = join(repo, '.git')
+  if (!existsSync(dotGit) || !lstatSync(dotGit).isDirectory()) return `${repo}/.git is missing or not a real folder (a symlink or a file); make the repository with --init-repo`
   if (!existsSync(join(repo, '.git', MARKER))) return `${repo} has no .git/${MARKER}; make one with --init-repo`
   // Git looks upward past an invalid .git, so the top level must be this folder itself.
   const top = git(repo, 'rev-parse', '--show-toplevel')

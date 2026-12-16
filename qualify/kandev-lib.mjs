@@ -46,7 +46,8 @@ export function readAgentLog(file) {
     const sp1 = line.indexOf(' '), sp2 = line.indexOf(' ', sp1 + 1)
     let msg = null
     try { msg = JSON.parse(line.slice(sp2 + 1)) } catch {}
-    return { t: Date.parse(line.slice(0, sp1)), dir: line.slice(sp1 + 1, sp2), msg, ...(msg ? {} : { raw: line.slice(sp2 + 1, sp2 + 201) }) }
+    const stamp = line.slice(0, sp1)
+    return { t: /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z$/.test(stamp) ? Date.parse(stamp) : NaN, dir: line.slice(sp1 + 1, sp2), msg, ...(msg ? {} : { raw: line.slice(sp2 + 1, sp2 + 201) }) }
   })
 }
 
@@ -87,8 +88,15 @@ export async function startKandev({ kandev, port, home: reuse = null, extraPath 
   const sink = (d) => { tailBuf = (tailBuf + d).slice(-4000); writeFileSync(logFile, d, { flag: 'a' }) }
   proc.stdout.on('data', sink)
   proc.stderr.on('data', sink)
+  // An exit during startup rejects, so the caller's cleanup runs; a later exit still ends the process.
+  let started = false, startFailure = null, failStart
+  const exited = new Promise((_, reject) => { failStart = reject })
+  exited.catch(() => {})
+  const earlyExit = (why) => { startFailure = new Error(`kandev ${why}; log: ${logFile}\n${tailBuf.trim().split('\n').slice(-5).join('\n')}`); failStart(startFailure) }
+  proc.on('error', (e) => { if (!stopping) earlyExit(`did not start (${e.message})`) })
   proc.on('exit', (code) => {
     if (stopping) return
+    if (!started) return earlyExit(`exited early with ${code}`)
     console.error(tailBuf)
     console.error(`kandev exited early with ${code}; log: ${logFile}`)
     process.exit(2)
@@ -113,7 +121,7 @@ export async function startKandev({ kandev, port, home: reuse = null, extraPath 
     return text ? JSON.parse(text) : null
   }
 
-  await waitFor('kandev to start', async () => (await fetch(`${base}/api/v1/workspaces`)).ok, { timeout: 90000, every: 500 })
+  await Promise.race([waitFor('kandev to start', async () => (await fetch(`${base}/api/v1/workspaces`)).ok, { timeout: 90000, every: 500 }), exited])
   // Settings writes, custom agent registration included, need the token the web page carries.
   interlock = (await (await fetch(`${base}/`)).text()).match(/"interimSettingsInterlockToken":"([^"]+)"/)?.[1]
   if (!interlock) throw new Error('no settings interlock token in the web page; Kandev changed how custom agents are registered')
@@ -148,6 +156,10 @@ export async function startKandev({ kandev, port, home: reuse = null, extraPath 
   const workflow = (workflows.workflows || workflows)[0].id
   const steps = await call('workflow.step.list', { workflow_id: workflow })
   const step = [...(steps.steps || steps)].sort((a, b) => a.position - b.position)[0].id
+  // With a busy port, another server can answer the startup checks before this one exits.
+  await sleep(300)
+  if (startFailure) { ws.close(); throw startFailure }
+  started = true
 
   return {
     home,
