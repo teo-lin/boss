@@ -1076,8 +1076,9 @@ If Kandev's record still files output under the wrong turn with no truncation, t
   - LATE OUTPUT SEEN if content goes out after that reply: between turns, as an update to a tool call P1 started, or tagged as P1 output.
   - SUSPECT if P2's reply is not exactly the requested nonce line. Untagged stale text after P2 can only be caught this way, so the P2 content is saved for a manual check.
   - Otherwise NOT SEEN.
-- **Self-test:** `--self-test` uses the fake agent and no model. It reports LATE OUTPUT SEEN for late output before and after P2, SUSPECT for a stale answer to P2, and NOT SEEN for a clean agent.
-- **Model-free test on v0.109.0:** same result as v0.106.0, also in a repeat with Kandev's HOME isolated. `live-late`, `live-late-tool`, `resume-late` and `resume-late-unsaved` still file P1 output under P2's turn. The Kandev bug is not fixed.
+  - A line from the agent after the cancel that is cut short and is not valid JSON cannot be judged. It does not change the verdict, but the result lists it as a warning for a manual check.
+- **Self-test:** `--self-test` uses the fake agent and no model. It reports LATE OUTPUT SEEN for late output before and after P2, SUSPECT for a stale answer to P2, and NOT SEEN for a clean agent. Two offline cases check that a failed Kandev start leaves no temporary home, and that a cut-short line after the cancel gives a warning.
+- **Model-free test on v0.109.0:** same result as v0.106.0. `live-late`, `live-late-tool`, `resume-late` and `resume-late-unsaved` still file P1 output under P2's turn. The Kandev bug is not fixed. A repeat gave the same result with Kandev's HOME isolated. That repeat ran on the code before commit `e7fd2c6`, when every Kandev start isolated HOME. HOME isolation is now opt-in, and the attribution test keeps the real HOME.
 
 | Run | Counted repetitions: cancel point | Verdict | Goose's own order |
 |---|---|---|---|

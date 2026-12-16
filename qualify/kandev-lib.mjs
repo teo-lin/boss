@@ -46,7 +46,7 @@ export function readAgentLog(file) {
     const sp1 = line.indexOf(' '), sp2 = line.indexOf(' ', sp1 + 1)
     let msg = null
     try { msg = JSON.parse(line.slice(sp2 + 1)) } catch {}
-    return { t: Date.parse(line.slice(0, sp1)), dir: line.slice(sp1 + 1, sp2), msg }
+    return { t: Date.parse(line.slice(0, sp1)), dir: line.slice(sp1 + 1, sp2), msg, ...(msg ? {} : { raw: line.slice(sp2 + 1, sp2 + 201) }) }
   })
 }
 
