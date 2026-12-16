@@ -35,7 +35,7 @@ provider: sysbot
 roles:
 ${roles.map((r, i) => `  - name: ${r}\n${i >= 3 ? '    provider: userbot\n' : ''}    prompt: |\n      ${r.toLowerCase()}\n`).join('')}`)
 // Records its arguments, then idles until the server is killed.
-for (const bot of ['sysbot', 'userbot']) {
+for (const bot of ['sysbot', 'userbot', 'opencode']) {
   writeFileSync(join(dir, 'bin', bot), `#!/bin/sh\nprintf '%s\\n' "$#" "$@" > "${dir}/out/${bot}-$$.args"\nexec sleep 600\n`)
   chmodSync(join(dir, 'bin', bot), 0o755)
 }
@@ -225,4 +225,38 @@ test("a held pane's first assignment reaches the provider without the stand-down
   assert.ok(five[1].endsWith(` ${STAND_DOWN}`), five[1])
   assert.equal(five[2], '')
   assert.ok(!readdirSync(join(dir, 'out')).includes('injected'), 'the assignment ran as a command')
+})
+
+test('held copilot panes, built from the shipped providers.yml, stay held and start opencode with the resolved model', { skip: !hasTmux }, async () => {
+  const cop = join(dir, 'copilot')
+  mkdirSync(cop, { recursive: true })
+  writeFileSync(join(cop, 'providers.yml'), readFileSync(join(dirname(FLEET), 'providers.yml')))
+  writeFileSync(join(cop, 'roles.yml'), `repo: .
+config_dir: /nonexistent
+provider: copilot.sol
+roles:
+  - name: SOL
+    prompt: |
+      sol
+  - name: OPUS
+    provider: copilot.github-copilot/claude-opus-4.6
+    prompt: |
+      opus
+`)
+  const r = spawnSync(FLEET, [sessionId(), dir], { env: { ...env, FLEET_ROLES: join(cop, 'roles.yml') }, encoding: 'utf8', cwd: dir })
+  assert.equal(r.status, 0, r.stderr)
+  const panes = () => tmux('list-panes', '-t', owned()[0].id, '-F', '#{@role} #{pane_id} #{@held}').stdout.trim().split('\n').map((l) => l.split(' '))
+  assert.deepEqual(panes().map(([role, , held]) => [role, held]), [['SOL', '1'], ['OPUS', '1']])
+  for (const [, id] of panes()) tmux('send-keys', '-t', id, 'Enter')
+  let got = []
+  for (let t = 0; t < 30 && got.length < 2; t++) {
+    await sleep(100)
+    got = readdirSync(join(dir, 'out')).filter((f) => f.startsWith('opencode-'))
+      .map((f) => readFileSync(join(dir, 'out', f), 'utf8').split('\n'))
+  }
+  const sol = got.find((a) => a[4]?.startsWith('ROLE: SOL.'))
+  const opus = got.find((a) => a[4]?.startsWith('ROLE: OPUS.'))
+  assert.ok(sol && opus, `opencode did not start in both panes: ${JSON.stringify(got)}`)
+  assert.deepEqual(sol.slice(0, 4), ['4', '-m', 'github-copilot/gpt-5.6-sol', '--prompt'])
+  assert.deepEqual(opus.slice(0, 4), ['4', '-m', 'github-copilot/claude-opus-4.6', '--prompt'])
 })
