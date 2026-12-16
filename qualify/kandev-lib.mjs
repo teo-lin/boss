@@ -8,7 +8,7 @@
 // agent histories or Ollama.
 
 import { spawn, spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -63,18 +63,20 @@ function findOnPath(name) {
 }
 
 // Pass the home of an earlier instance to restart Kandev on the same data.
-export async function startKandev({ kandev, port, home: reuse = null }) {
+// extraPath and env let a test put a recording shim (for example a real `goose`) in front.
+export async function startKandev({ kandev, port, home: reuse = null, extraPath = [], env: extraEnv = {} }) {
   // Kandev splits a custom agent's command on whitespace, and Windows limits the length
-  // of the socket path under the home folder: both rule out long or spaced paths.
-  const home = reuse || mkdtempSync(join(tmpdir(), 'kq-')).replaceAll('\\', '/')
+  // of the socket path under the home folder: both rule out long or spaced paths. Kandev
+  // also refuses a home under a symlink, such as macOS's /var, hence realpathSync.
+  const home = reuse || mkdtempSync(join(realpathSync(tmpdir()), 'kq-')).replaceAll('\\', '/')
   if (/\s/.test(home + AGENT)) throw new Error(`paths must not contain spaces: ${home} ${AGENT}`)
   mkdirSync(`${home}/agents`, { recursive: true })
 
   const env = {}
   for (const [k, v] of Object.entries(process.env)) if (k.toUpperCase() !== 'PATH') env[k] = v
   const sys = WIN ? [join(process.env.SystemRoot || 'C:/Windows', 'System32'), process.env.SystemRoot || 'C:/Windows'] : ['/usr/bin', '/bin']
-  env.PATH = [dirname(process.execPath), findOnPath('git'), ...sys].filter(Boolean).join(delimiter)
-  Object.assign(env, { KANDEV_HOME_DIR: home, OLLAMA_HOST: '127.0.0.1:9', GOOSE_PATH_ROOT: `${home}/goose` })
+  env.PATH = [...extraPath, dirname(process.execPath), findOnPath('git'), ...sys].filter(Boolean).join(delimiter)
+  Object.assign(env, { KANDEV_HOME_DIR: home, OLLAMA_HOST: '127.0.0.1:9', GOOSE_PATH_ROOT: `${home}/goose` }, extraEnv)
 
   const logFile = `${home}/kandev.log`
   const proc = spawn(kandev, ['--port', String(port), '--headless'], { env, stdio: ['ignore', 'pipe', 'pipe'], detached: !WIN })

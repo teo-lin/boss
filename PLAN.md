@@ -988,6 +988,26 @@ If Kandev's record still files output under the wrong turn with no truncation, t
 | Archive | `task.archive` | Running session cancelled, processes end, `archived_at` set; the task state stays `IN_PROGRESS` | Use `archived_at` |
 | Kandev crash | `session.recover` (action `continue_from_history`) | A plain resume gets `CONFLICT`. The explicit continuation starts a new native conversation seeded from Kandev's history; the interrupted prompt is not resent | Reissue the interrupted assignment |
 
+### Bookshelf runs (b) and (c) (16 December 2026)
+
+`qualify/kandev-bookshelf.mjs` runs the bookshelf sequence through Kandev with real Goose. `qualify/acp-recorder.mjs` stands in as the `goose` on Kandev's PATH and logs every ACP line with its time, so Goose's side is observed, not inferred. A recorder in front of Ollama logs each request's token count.
+
+- **Setup:** macOS arm64, Kandev v0.109.0 (release archive, checksum verified), Goose 1.63.0, `qwen3.5:9b` on Ollama 0.40.22 (MLX runner), throwaway Kandev home and Goose profile, `GOOSE_MODE=auto`.
+- **Model-free test on v0.109.0:** same result as v0.106.0. `live-late`, `live-late-tool`, `resume-late` and `resume-late-unsaved` still file P1 output under P2's turn. The Kandev bug is not fixed.
+
+| Run | Repetitions with a real mid-turn cancel | Goose output after its `cancelled` response | Kandev's P2 turn | Goose's own order |
+|---|---|---|---|---|
+| (b) resume | 5: during thinking, during a running `sleep 40` shell call (twice), during the answer; two of them with a P2 that calls a Kandev task tool | None | Only P2's answer (and P2's own tool calls) | Right: the interrupted tool result is stored before the cancel response |
+| (c) fresh session | 2: during thinking, during a running shell call | None | Only P2's answer | Right |
+
+**Verdict: not reproduced.** Goose did not send anything between turns, so Kandev's bug was not triggered and every P2 turn was clean. The 5 December mismatch needs output that arrives between turns. Real Goose did not produce it here.
+
+- **Kandev's turn records still can't serve as gate evidence.** The bug is real (model-free test). Any harness or version that sends late output will trigger it. Nonce and assignment matching stays mandatory.
+- **Goose with Kandev sends about 23,000 prompt tokens per request** (64 tools, 47 of them Kandev's). The MLX runner processed the whole prompt above the 16k setting, with no truncation logged. A runner that truncates at 4,096 or 8,192 tokens would cut most of it. That fits the 5 December context explanation, but this run does not prove it.
+- **Goose drops a turn when the model streams nothing for 120 s.** Twice the model started a large file-writing tool call; Goose ended the turn with `Ollama stream stalled` before the cancel. Those two repetitions don't count above.
+- **A fresh Kandev session on the same task** gets a note about earlier sessions, not their conversation.
+- **Not run:** a stronger model, because the Mac ran out of memory. The 9B model used about 7.7 GB, with a 10.7 GB peak.
+
 # IMPLEMENTATION PLAN
 
 _Updated 2026-12-05 to reflect the MARKET REVIEW, OTHER ORCHESTRATORS and the REVIEW above. Updated again 2026-12-07 after the hands-on Kandev evaluation in the [KANDEV EVALUATION](#kandev-evaluation) above. The changes on 12-07:_
@@ -1074,6 +1094,7 @@ The MARKET REVIEW's decision stands: compare before writing a coordinator. M0 co
 
 1. **The bookshelf test.** After a cancelled turn and a resume, Kandev recorded the cancelled prompt's answer under the new turn's ID. This test finds out whose fault that is.
    - **Status on 2026-12-07:** run (a) is done. Goose without Kandev answered correctly in all three repetitions, and stored its messages in the right order ([bookshelf follow-up](#bookshelf-follow-up-7-december-2026)). A model-free test then showed that Kandev files output arriving between turns under the next turn ([model-free attribution test](#model-free-attribution-test-7-december-2026)). Runs (b) and (c) remain, to show whether Goose produces such output.
+   - **Status on 2026-12-16:** runs (b) and (c) are done ([results](#bookshelf-runs-b-and-c-16-december-2026)). Goose sent nothing between turns, so the mismatch was not reproduced. The Kandev bug remains in v0.109.0, so Kandev's turn records are still not gate evidence.
    - **Sequence:** send a long prompt, cancel it mid-turn, stop the session, and resume the same native session. Then send a short assignment that asks the worker to reply with a nonce and the assignment ID only.
    - **Runs:**
      - (a) directly against `goose acp`, without Kandev;
