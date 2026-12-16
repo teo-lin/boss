@@ -1,0 +1,171 @@
+// One loader for roles.yml (or a profile), providers.yml and prices.yml: a bad field names file, entry, field and what was expected.
+
+import { readFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { basename, dirname, join, resolve } from 'node:path'
+import { parseDocument } from 'yaml'
+import { z } from 'zod'
+
+export class ConfigError extends Error {}
+
+// roles.mjs hands fleet.sh one record per line, so a value with a line break would split its record.
+const line = z.string().min(1).refine((s) => !/[\r\n]/.test(s), { message: 'text on one line' })
+
+const Role = z.strictObject({
+  name: line,
+  provider: line.optional(),
+  // Verbatim, comma-separated: these are real permission names, not an alias scheme.
+  tools: z.string().refine((s) => !/[\r\n]/.test(s), { message: 'text on one line' }).optional(),
+  prompt: z.string().optional(),
+})
+
+const RolesFile = z.strictObject({
+  repo: line,
+  config_dir: line,
+  provider: line.optional(),
+  peer: z.string().optional(),
+  roles: z.array(Role).min(1),
+})
+
+const Provider = z.strictObject({
+  bin: line,
+  models: z.array(line).min(1),
+  prompt_style: z.enum(['system', 'user']).default('user'),
+  // Without {prompt} the brief is dropped silently and the pane has no role.
+  cmd: line.refine((s) => s.includes('{prompt}'), { message: 'a command that contains {prompt}' }),
+  tools_flag: line.refine((s) => s.includes('{tools}'), { message: 'a flag that contains {tools}' }).optional(),
+  peer: z.string().optional(),
+})
+
+const ProvidersFile = z.record(z.string(), Provider)
+
+const rate = z.number().nonnegative()
+const PricesFile = z.record(z.string(), z.strictObject({ input: rate, cache_write: rate, cache_read: rate, output: rate }))
+
+// A dot splits provider from model in roles.yml, so a provider name cannot contain one.
+const PROVIDER_NAME = /^[A-Za-z_][\w-]*$/
+
+const fail = (lines) => { throw new ConfigError([lines].flat().join('\n')) }
+
+function readYaml(path, missingHint = '') {
+  let src
+  try {
+    src = readFileSync(path, 'utf8')
+  } catch (e) {
+    if (e.code === 'ENOENT') fail(`missing ${path}${missingHint}`)
+    throw e
+  }
+  const doc = parseDocument(src)
+  if (doc.errors.length) fail(doc.errors.map((e) => `${basename(path)}: ${e.message.trimEnd()}`))
+  return doc.toJS()
+}
+
+function shown(v) {
+  if (v === undefined) return 'nothing (the field is missing)'
+  if (v === null) return 'an empty value'
+  if (Array.isArray(v)) return 'a list'
+  if (typeof v === 'object') return 'a mapping'
+  if (typeof v === 'string') return v === '' ? 'empty text' : JSON.stringify(v.length > 60 ? `${v.slice(0, 57)}...` : v)
+  return `${typeof v} ${v}`
+}
+
+const TYPE_WORDS = { string: 'text', number: 'a number', array: 'a list', object: 'a mapping', record: 'a mapping' }
+
+const inner = (s) => (['optional', 'default'].includes(s?.def?.type) ? inner(s.def.innerType) : s)
+
+function keysAt(schema, path) {
+  let s = inner(schema)
+  for (const p of path) s = inner(typeof p === 'number' ? s?.element : (s?.shape?.[p] ?? s?.valueType))
+  return s?.shape ? Object.keys(s.shape) : []
+}
+
+function expectedOf(issue) {
+  switch (issue.code) {
+    case 'invalid_type': return TYPE_WORDS[issue.expected] ?? issue.expected
+    case 'too_small': return issue.origin === 'array' ? `a list with at least ${issue.minimum} item` : 'non-empty text'
+    case 'too_big': return `at most ${issue.maximum}`
+    case 'invalid_value': return `one of ${issue.values.join(', ')}`
+    default: return issue.message
+  }
+}
+
+const valueAt = (data, path) => path.reduce((v, p) => (v == null ? undefined : v[p]), data)
+const fieldName = (path) => path.map((p, i) => (typeof p === 'number' ? `[${p}]` : `${i ? '.' : ''}${p}`)).join('')
+
+// labelOf splits an issue path into the entry it belongs to ("role DEVELOPER") and the field within it.
+function check(schema, data, file, labelOf) {
+  const r = schema.safeParse(data)
+  if (r.success) return r.data
+  fail(r.error.issues.map((issue) => {
+    const [entry, rest] = labelOf(issue.path, data)
+    const at = `${file}: ${entry ? `${entry}: ` : ''}`
+    if (issue.code === 'unrecognized_keys') {
+      return `${at}unknown field ${issue.keys.map((k) => `"${fieldName([...rest, k])}"`).join(', ')}; allowed: ${keysAt(schema, issue.path).join(', ')}`
+    }
+    const where = rest.length ? `field "${fieldName(rest)}"` : 'the whole file'
+    return `${at}${where}: expected ${expectedOf(issue)}, got ${shown(valueAt(data, issue.path))}`
+  }))
+}
+
+function roleLabel(path, data) {
+  if (path[0] !== 'roles' || typeof path[1] !== 'number') return [null, path]
+  const name = data?.roles?.[path[1]]?.name
+  return [typeof name === 'string' && name ? `role ${name}` : `role #${path[1] + 1}`, path.slice(2)]
+}
+
+const keyLabel = (kind) => (path) => (path.length ? [`${kind} "${path[0]}"`, path.slice(1)] : [null, path])
+
+export function loadProviders(path) {
+  const file = basename(path)
+  const providers = check(ProvidersFile, readYaml(path, ' — the provider registry roles.yml selects from'), file, keyLabel('provider'))
+  const bad = Object.keys(providers).filter((n) => !PROVIDER_NAME.test(n))
+  if (bad.length) fail(bad.map((n) => `${file}: provider "${n}": name must be letters, digits, _ or - (a dot separates provider from model)`))
+  for (const [name, p] of Object.entries(providers)) p.name = name
+  return providers
+}
+
+export function loadPrices(path) {
+  return check(PricesFile, readYaml(path) ?? {}, basename(path), keyLabel('price'))
+}
+
+// Paths live in .env; roles.yml only names the variable, and fleet.sh sources .env first.
+function expandPath(value, key, file, env) {
+  const filled = value.replace(/\$\{([A-Za-z_]\w*)(?::-([^}]*))?\}/g, (_, name, fallback) => {
+    const v = env[name] || fallback
+    if (v === undefined) fail(`${file}: "${key}" needs $${name} — set it in .env (see .env.example)`)
+    return v
+  })
+  const tilde = filled.startsWith('~/') ? join(homedir(), filled.slice(2)) : filled
+  return resolve(tilde)
+}
+
+// Split once, not on every dot: model names contain them (gpt-5.4). No model = the provider's first.
+function resolveProvider(spec, roleName, providers, file) {
+  const dot = spec.indexOf('.')
+  const name = dot === -1 ? spec : spec.slice(0, dot)
+  const provider = Object.hasOwn(providers, name) ? providers[name] : undefined
+  if (!provider) {
+    fail(`${file}: role ${roleName} wants provider "${name}"; providers.yml has: ${Object.keys(providers).join(', ')}`)
+  }
+  const model = dot === -1 ? provider.models[0] : spec.slice(dot + 1)
+  if (!provider.models.includes(model)) {
+    fail(`${file}: role ${roleName} wants ${name}.${model}; allowed models: ${provider.models.join(', ')}`)
+  }
+  return { provider, model }
+}
+
+// Everything fleet.sh needs, validated and resolved: paths expanded, each role bound to one provider and model.
+export function loadFleet(rolesPath, providersPath = join(dirname(rolesPath), 'providers.yml'), env = process.env) {
+  const file = basename(rolesPath)
+  const cfg = check(RolesFile, readYaml(rolesPath), file, roleLabel)
+  const repo = expandPath(cfg.repo, 'repo', file, env)
+  const config_dir = expandPath(cfg.config_dir, 'config_dir', file, env)
+  const providers = loadProviders(providersPath)
+  const roles = cfg.roles.map((r) => ({
+    name: r.name,
+    prompt: r.prompt ?? '',
+    tools: (r.tools ?? '').split(',').map((s) => s.trim()).filter(Boolean).join(','),
+    ...resolveProvider(r.provider || cfg.provider || 'claude', r.name, providers, file),
+  }))
+  return { repo, config_dir, peer: cfg.peer ?? '', roles }
+}

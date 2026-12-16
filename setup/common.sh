@@ -62,6 +62,25 @@ rc_for_shell() {
   esac
 }
 
+# install_node_deps <afox-dir> — npm ci from package-lock.json, which pins each package's version and sha512.
+install_node_deps() {
+  _dir="$1"
+  _ndir="$_dir"
+  # node on Windows is a native binary and cannot open a /c/... path.
+  if command -v cygpath >/dev/null 2>&1; then _ndir="$(cygpath -w "$_dir")"; fi
+  if node -e 'const d = process.argv[1], fs = require("fs"); for (const [k, v] of Object.entries(require(d + "/package-lock.json").packages)) if (k && JSON.parse(fs.readFileSync(d + "/" + k + "/package.json")).version !== v.version) process.exit(1)' "$_ndir" >/dev/null 2>&1; then
+    say "already installed at the locked versions"
+    return 0
+  fi
+  say "npm ci (versions and sha512 hashes from package-lock.json)"
+  if (cd "$_dir" && npm ci --ignore-scripts --no-audit --no-fund --no-update-notifier >/dev/null); then
+    say "installed"
+  else
+    warn "npm ci failed — fleet.sh cannot read roles.yml without these packages"
+    return 1
+  fi
+}
+
 # set_env_key <.env> <KEY> <value> — add or replace one key, leaving the rest alone.
 set_env_key() {
   _env="$1"; _key="$2"; _val="$3"

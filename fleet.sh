@@ -36,9 +36,16 @@ session_id() {
   print -r -- "$id"
 }
 no_session() { echo "no tmux session '${1:-(current)}'; nothing done" >&2; exit 1 }
+need_node() {
+  command -v node >/dev/null 2>&1 || { echo "node required to read roles.yml" >&2; exit 1 }
+  [ -f "$DIR/node_modules/yaml/package.json" ] && [ -f "$DIR/node_modules/zod/package.json" ] || {
+    echo "afox's config loader needs its npm packages: run 'npm ci' in $DIR (or re-run setup.sh)" >&2; exit 1
+  }
+}
 
 if [ "$1" = "--cost" ]; then
   shift
+  need_node
   CSESS="$(session_id "$1")"
   [ -n "$CSESS" ] || no_session "$1"
   CMAN="$(manifest_for "$CSESS")"
@@ -91,7 +98,7 @@ case "$HOLD_MODE" in
   *) echo "FLEET_HOLD must be user, all or off (got '$HOLD_MODE')" >&2; exit 1 ;;
 esac
 
-command -v node >/dev/null 2>&1 || { echo "node required to read roles.yml" >&2; exit 1 }
+need_node
 # A profile is just a different roles file. FLEET_ROLES takes a bare name next
 # to this script (roles.local.yml) or any path. Resolved after .env is sourced,
 # so a machine can pick its default there instead of exporting it every time.

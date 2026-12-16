@@ -360,18 +360,25 @@ test('setup stops with a clear message when zsh, or its flock support, is missin
   const farm = join(dir, 'farm')
   const stubs = join(dir, 'setupstubs')
   for (const d of [farm, stubs, join(stubs, 'linux')]) mkdirSync(d, { recursive: true })
-  // Every tool from /bin and /usr/bin but zsh, so "zsh absent" holds wherever this runs.
+  // Every tool from /bin and /usr/bin but zsh and npm, so "absent" holds wherever this runs.
   const linked = new Set(readdirSync(farm))
   const link = (target, name) => { if (!linked.has(name)) { symlinkSync(target, join(farm, name)); linked.add(name) } }
   for (const d of ['/bin', '/usr/bin']) {
-    for (const f of readdirSync(d)) if (!f.startsWith('zsh')) link(join(d, f), f)
+    for (const f of readdirSync(d)) if (!f.startsWith('zsh') && f !== 'npm') link(join(d, f), f)
   }
   for (const t of ['tmux', 'node']) link(spawnSync('sh', ['-c', `command -v ${t}`], { encoding: 'utf8' }).stdout.trim(), t)
+  const alone = (t) => {
+    const d = join(dir, `${t}bin`)
+    mkdirSync(d, { recursive: true })
+    if (!existsSync(join(d, t))) symlinkSync(spawnSync('sh', ['-c', `command -v ${t}`], { encoding: 'utf8' }).stdout.trim(), join(d, t))
+    return d
+  }
+  const npmDir = alone('npm')
   writeFileSync(join(stubs, 'zsh'), '#!/bin/sh\n[ "$1" = --version ] && { echo "zsh 5.0 (stub)"; exit 0; }\nexit 1\n')
   writeFileSync(join(stubs, 'linux', 'uname'), '#!/bin/sh\necho Linux\n')
   chmodSync(join(stubs, 'zsh'), 0o755)
   chmodSync(join(stubs, 'linux', 'uname'), 0o755)
-  const realZsh = dirname(spawnSync('sh', ['-c', 'command -v zsh'], { encoding: 'utf8' }).stdout.trim())
+  const realZsh = alone('zsh')
   const setup = (path) => spawnSync('/bin/sh', [join(dirname(FLEET), 'setup.sh'), '--minimal'],
     { env: { HOME: home, SHELL: '/bin/bash', PATH: path }, encoding: 'utf8' })
   const home = join(dir, 'setuphome')
@@ -386,7 +393,12 @@ test('setup stops with a clear message when zsh, or its flock support, is missin
     assert.equal(noFlock.status, 1, os + noFlock.stdout + noFlock.stderr)
     assert.match(noFlock.stderr, /no zsh\/system module with flock support/)
     assert.deepEqual(rcFiles(), [], 'a failed setup wired fleet into the rc file')
-    const ok = setup(`${os}${farm}:${realZsh}`)
+    const noNpm = setup(`${os}${farm}:${realZsh}`)
+    assert.equal(noNpm.status, 1, os + noNpm.stdout + noNpm.stderr)
+    assert.match(noNpm.stderr, /npm is missing/)
+    assert.deepEqual(rcFiles(), [], 'a setup without npm wired fleet into the rc file')
+    // node_modules is already at the locked versions here, so setup skips npm ci and needs no network.
+    const ok = setup(`${os}${farm}:${npmDir}:${realZsh}`)
     assert.equal(ok.status, 0, os + ok.stdout + ok.stderr)
     assert.match(ok.stdout, /zsh {3}\d/)
     assert.match(readFileSync(join(home, rcFiles()[0]), 'utf8'), /fleet\(\)/)

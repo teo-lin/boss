@@ -1690,6 +1690,8 @@ Broaden the roster or redesign the UI only after the pilot decision is recorded.
 - Pause the Windows port tickets (`afox-r0s`, `afox-899`, `afox-uvj`) until the pilot decides.
 - The README names `afox-99q` and `afox-2fc` for the gate and the per-ticket lifecycle, but they exist only in the Mac's database. Check their status during the Beads reconciliation (`afox-2cq`) before creating duplicates.
 
+**Config format (`afox-pqw`), decided: YAML stays on disk.** `roles.yml`, `providers.yml` and `prices.yml` keep their comments and their `prompt: |` blocks, which are the most readable part of the roster and which JSON cannot hold. One loader, `config.mjs`, parses them with the `yaml` package and checks the result with `zod` schemas, so a wrong field names the file, the role or provider, the field and what was expected, in place of the two hand-written parsers that shifted fields or returned empty strings. Both packages are pinned in `package-lock.json` with sha512 hashes and installed by `npm ci`. The `0x1f` record stream from `roles.mjs` to `fleet.sh` stays: data still has to cross into zsh, and any replacement is another delimiter or an `eval`.
+
 **Decisions for the user:**
 
 1. **Kandev's AGPLv3 license.** Running Kandev unmodified as a local service, and integrating through its API, keeps coupling low. The license question bites only if afox modifies, embeds or redistributes Kandev's code.

@@ -98,7 +98,9 @@ cp .env.example .env    # optional: CLAUDE_CONFIG_DIR. Quote the values.
 exec $SHELL             # or just open a new pane
 ```
 
-Requires tmux, node and zsh with the `zsh/system` module (`fleet.sh` is a zsh script and uses `zsystem flock`), on every platform, whatever your login shell is. `setup.sh` checks all three.
+Requires tmux, node, npm and zsh with the `zsh/system` module (`fleet.sh` is a zsh script and uses `zsystem flock`), on every platform, whatever your login shell is. `setup.sh` checks all four.
+
+npm is needed once, for two packages that read the config: `yaml` (parses `roles.yml`, `providers.yml`, `prices.yml`) and `zod` (checks every field and names the wrong one). `setup.sh` runs `npm ci`, which installs the exact versions in `package-lock.json` and refuses any package whose sha512 hash does not match the lockfile. Without setup: `npm ci --ignore-scripts` in this directory. `fleet.sh` stops with that instruction if the packages are missing.
 
 The `fleet` function is added for zsh, bash and fish only. PowerShell is out of scope — tmux has no native Windows build; under WSL this works unchanged.
 
@@ -126,7 +128,7 @@ A dying pane command makes tmux drop the whole window, so `set -e` aborts with n
 3. Pass `-c "$REPO"` to `new-window`/`split-window` — panes otherwise inherit the caller's cwd (wrong tree, fresh trust prompt).
 4. Roles go in pane-scoped user options, not pane titles — claude overwrites the title via OSC. `set -p @role X` + `pane-border-format '#{pane_index}: #{@role}'`.
 5. `-d` on `new-window`/`split-window` or it steals focus.
-6. `roles.mjs` separates fields with US (`0x1f`), not tab — tab is IFS whitespace, so zsh's `read` collapses runs of it. One empty field (a provider with no `tools_flag`) shifted every field after it, and `bin` came back as `devin.swe`.
+6. `roles.mjs` hands `config.mjs`'s validated config to `fleet.sh` with fields separated by US (`0x1f`), not tab — tab is IFS whitespace, so zsh's `read` collapses runs of it. One empty field (a provider with no `tools_flag`) shifted every field after it, and `bin` came back as `devin.swe`.
 7. `${tpl%%\{x\}*}${v}${tpl#*\{x\}}` silently _duplicates_ the whole template when `{x}` is absent, so every placeholder substitution is guarded by a presence test.
 8. Every provider gates first use behind its own trust prompt, and they are not the same. Observed: codex asks to trust the directory **and then** to trust 4 changed hooks — two prompts before the pane is usable. Budget for that on a fresh `repo`.
 
