@@ -1,0 +1,57 @@
+qualify/fake-acp-agent.mjs
+  s_f58c0d0d350d46::t_34ec2e32dc8c3f 35,37
+  s_f58c0d0d350d46::t_9b03aeaf8a8383 66
+  s_f58c0d0d350d46::t_6e20cfcaf40694 194-195
+qualify/adoption-row1.mjs
+  s_f58c0d0d350d46::t_6c765f6a5018c7 258
+  s_f58c0d0d350d46::t_2b5879f56702ec 333-339
+  s_f58c0d0d350d46::t_a0bea6fd73e5c3 376-378
+  s_f58c0d0d350d46::t_d14f7e33c79954 217-219,221,223,225
+  s_f58c0d0d350d46::t_b882d1702bf9c0 56-57
+  s_f58c0d0d350d46::t_938a7cbf6f7765 236-237
+  s_f58c0d0d350d46::t_15e5107a471d4b 19,295,344
+  s_f58c0d0d350d46::t_f22976f325fcb0 241-245
+  s_f58c0d0d350d46::t_388fe9fc1651ad 37-38
+  s_f58c0d0d350d46::t_1e123c73a300d2 73-74,76-77,80-81,84-85,92
+  s_f58c0d0d350d46::t_af2b8706b5586a 227
+  s_f58c0d0d350d46::t_b42ada62625089 106-107
+  s_f58c0d0d350d46::t_40db88e7ea584e 27-28
+  s_f58c0d0d350d46::t_0ebb1a8abd855a 112,120-121,127,136,146,148,161,172,180,269,272,278
+  s_f58c0d0d350d46::t_d42087a25059cf 251
+  s_f58c0d0d350d46::t_d29bbc9c830657 390
+  s_f58c0d0d350d46::t_554eab8057bfc4 13
+PLAN.md
+  s_f58c0d0d350d46::t_264527641558a1 903
+  s_f58c0d0d350d46::t_fa8b8a1c64d4d2 1039
+  s_f58c0d0d350d46::t_7298ff2ab42fbb 1032
+  s_f58c0d0d350d46::t_ed20c555baee89 996-1031,1033-1038,1040-1052
+qualify/adoption-lib.mjs
+  s_f58c0d0d350d46::t_db0579ac92ef66 226-234,243,248,250
+  s_f58c0d0d350d46::t_1141036ad4661b 96
+  s_f58c0d0d350d46::t_16129b00d1ea75 70
+  s_f58c0d0d350d46::t_0e4932962c4841 57
+  s_f58c0d0d350d46::t_9f7dc24f599a9f 69
+  s_f58c0d0d350d46::t_4999a6d9655e72 81
+  s_f58c0d0d350d46::t_69efdef6f4274d 24-38,40,42-43,45
+  s_f58c0d0d350d46::t_259e9af7aac28e 235,254
+  s_f58c0d0d350d46::t_4943acf075e2fc 264,269,272
+  s_f58c0d0d350d46::t_b758e85b4f5100 64-68,71-80,82-95,97-102
+  s_f58c0d0d350d46::t_2e78ed28a06399 130-163,168-176,178-182,187
+  s_f58c0d0d350d46::t_bc621846f9e9f0 4
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "70ecc3fc76c4fdb341666b5659cd829d9d9c57d8",
+  "prompts": {},
+  "sessions": {
+    "s_f58c0d0d350d46": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "b586cf46-75de-4fd7-a017-c2ba9e0fa67e",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "teolin <85103697+teo-lin@users.noreply.github.com>"
+    }
+  }
+}
