@@ -99,7 +99,17 @@ test('a launch of five roles at 80x24 builds a labelled fleet and keeps fleet-no
   assert.ok(windows().some((w) => w.id === notes), 'fleet-notes was killed')
   const [win] = owned()
   assert.equal(owned().length, 1)
+  assert.equal(win.name, 'fleet')
   assert.deepEqual(roleOrder(win.id), roles)
+})
+
+test('an unknown session is refused and nothing is built', { skip: !hasTmux }, () => {
+  const before = JSON.stringify(windows())
+  const r = fleet('nosuch', dir)
+  assert.equal(r.status, 1)
+  assert.match(r.stderr, /no tmux session 'nosuch'/)
+  assert.equal(JSON.stringify(windows()), before)
+  assert.ok(!readdirSync(stateDir).some((f) => f.startsWith('fleet-.')), 'state keyed by an empty session')
 })
 
 test('a failed launch keeps fleet-notes and the previous fleet, and leaves no partial window', { skip: !hasTmux }, () => {
@@ -140,10 +150,12 @@ test('a relaunch replaces only the window afox owns', { skip: !hasTmux }, () => 
   assert.equal(windows().filter((w) => w.name === 'fleet' && w.owned !== '1').length, 1, "the user's own 'fleet' window was killed")
 })
 
-test('a fleet built before the ownership marker is released and replaced', { skip: !hasTmux }, () => {
+test('a fleet built before the ownership marker is released and replaced, whichever pane is active', { skip: !hasTmux }, () => {
   const [win, pane] = tmux('new-window', '-dP', '-F', '#{window_id} #{pane_id}', '-t', 't', '-n', 'fleet', 'sleep 600').stdout.trim().split(' ')
   tmux('set-option', '-p', '-t', pane, '@role', 'OLD')
   tmux('set-option', '-p', '-t', pane, '@held', '1')
+  const shell = tmux('split-window', '-dP', '-F', '#{pane_id}', '-t', pane, 'sleep 600').stdout.trim()
+  tmux('select-pane', '-t', shell)
   assert.match(fleet('--release', sessionId()).stdout, new RegExp(`released ${pane}\\b`))
   assert.equal(fleet(sessionId(), dir).status, 0)
   assert.ok(!windows().some((w) => w.id === win), 'the pre-marker fleet survived')

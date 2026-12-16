@@ -25,9 +25,9 @@ mkdir -p "$STATE_DIR"
 chmod 700 "$STATE_DIR" 2>/dev/null || true
 [[ -O $STATE_DIR && ! -L $STATE_DIR ]] || { echo "$STATE_DIR is not a directory you own; refusing to use it" >&2; exit 1 }
 manifest_for() { print -r -- "$STATE_DIR/fleet-${1//[^A-Za-z0-9]/_}.json" }
-# Marker, not name ("session:fleet" prefix-matches "fleet-notes"); clause 2 adopts labelled pre-marker fleets.
-OWNED_AWK='$2=="1" || ($3!="" && $4=="fleet" && NF==4) {print $1}'
-owned_windows() { tmux list-windows -t "$1" -F '#{window_id}|#{@afox_fleet}|#{@role}|#{window_name}' 2>/dev/null | awk -F'|' "$OWNED_AWK" }
+# Marker, not name ("session:fleet" prefix-matches "fleet-notes"); clause 2 adopts pre-marker fleets with any labelled pane.
+OWNED_AWK='($2=="1" || ($3!="" && $4=="fleet" && NF==4)) && !seen[$1]++ {print $1}'
+owned_windows() { tmux list-panes -s -t "$1" -F '#{window_id}|#{@afox_fleet}|#{@role}|#{window_name}' 2>/dev/null | awk -F'|' "$OWNED_AWK" }
 
 if [ "$1" = "--cost" ]; then
   shift
@@ -42,7 +42,7 @@ if [ "$1" = "--release" ]; then
   RSESS="${1:-$(tmux display-message -p '#{session_id}')}"
   HELD_PANES=""
   for w in $(owned_windows "$RSESS"); do
-    HELD_PANES+="$(tmux list-panes -t "$w" -F '#{pane_id}|#{@held}' | awk -F'|' '$2=="1"{print $1}')"$'\n'
+    HELD_PANES+="$( { tmux list-panes -t "$w" -F '#{pane_id}|#{@held}' 2>/dev/null || true } | awk -F'|' '$2=="1"{print $1}')"$'\n'
   done
   if [ -z "${HELD_PANES//$'\n'/}" ]; then
     echo "no held panes in the fleet of session $RSESS"
@@ -146,7 +146,10 @@ done
 NEW_WIN=""
 if [ -z "$FLEET_DRY_RUN" ]; then
   # One lock and one manifest per session, whether it was named, given as $43, or left implicit.
-  SESS="$(tmux display-message -p -t "$SESS" '#{session_id}')" || { echo "no tmux session '$SESS'" >&2; exit 1 }
+  # tmux prints nothing and exits 0 for an unknown session, so test the output, not the status.
+  ASKED="$SESS"
+  SESS="$(tmux display-message -p -t "$ASKED" '#{session_id}' 2>/dev/null)" || true
+  [ -n "$SESS" ] || { echo "no tmux session '$ASKED'; nothing built" >&2; exit 1 }
   # Interleaved launches half-build both windows; flock, unlike a pid file, frees itself however we die.
   zmodload zsh/system
   zsystem supports flock || { echo "this zsh cannot lock files (zsystem flock), so fleet cannot refuse a second launch; not starting" >&2; exit 1 }
@@ -159,10 +162,13 @@ if [ -z "$FLEET_DRY_RUN" ]; then
   OLD_WINDOWS=($(owned_windows "$SESS"))
   # The old fleet stays up until the new one is complete; a failed or interrupted build removes only its own window.
   drop_new() { if [ -n "$NEW_WIN" ]; then tmux kill-window -t "$NEW_WIN" 2>/dev/null; fi }
+  GOT_SIGNAL=0
+  stop_if_signalled() { if (( GOT_SIGNAL )); then drop_new; exit $GOT_SIGNAL; fi }
   trap 'drop_new' EXIT
-  trap 'drop_new; exit 129' HUP
-  trap 'drop_new; exit 130' INT
-  trap 'drop_new; exit 143' TERM
+  # Only noted: acting at once would race the tmux call still in flight, which then builds into a dead window.
+  trap 'GOT_SIGNAL=129' HUP
+  trap 'GOT_SIGNAL=130' INT
+  trap 'GOT_SIGNAL=143' TERM
 fi
 
 # -d throughout so panes do not steal focus while the window is being built.
@@ -228,10 +234,12 @@ for i in {1..${#NAMES}}; do
   # is inserted directly after it — creation order comes out reversed, and the
   # roles ended up on the wrong panes. A pane id never changes or renumbers.
   if (( i == 1 )); then
-    ids="$(tmux new-window -dP -F '#{window_id} #{pane_id}' -c "$REPO" -t "$SESS" -n "$WIN" "$cmd")"
+    # Marked in the same tmux call, so no signal can leave an unmarked window; "=" takes only the exact name.
+    building="$SESS:=$WIN-build-$$"
+    ids="$(tmux new-window -dP -F '#{window_id} #{pane_id}' -c "$REPO" -t "$SESS" -n "$WIN-build-$$" "$cmd" \; \
+      set-option -w -t "$building" @afox_fleet 1 \; rename-window -t "$building" "$WIN")"
     NEW_WIN="${ids%% *}"
     PANES+=("${ids#* }")
-    tmux set-option -w -t "$NEW_WIN" @afox_fleet 1
   else
     # Split the pane just created, not the window: targeting the window splits
     # whichever pane is active (always pane 0 under -d), which inserted each new
@@ -240,6 +248,7 @@ for i in {1..${#NAMES}}; do
     # Halving the newest pane each time ran out of rows at 80x24 by the fifth role.
     tmux select-layout -t "$NEW_WIN" tiled
   fi
+  stop_if_signalled
 done
 
 if [ -n "$FLEET_DRY_RUN" ]; then
@@ -257,6 +266,7 @@ for i in {1..${#NAMES}}; do
   tmux set-option -p -t "${PANES[$i]}" @model "${MODELS[$i]}"
   tmux set-option -p -t "${PANES[$i]}" @held "${HELD[$i]}"
 done
+stop_if_signalled
 
 # Complete: a launch from inside the old fleet gets SIGHUP when it goes, and must not undo or stop now.
 trap - EXIT INT TERM
@@ -313,7 +323,7 @@ tmux set-option -t "$SESS" destroy-unattached on
 # the current session's window.
 # Literal prefix compare, not regex: session ids start with "$", which awk would
 # read as an end-of-string anchor and match nothing.
-OTHERS="$(tmux list-windows -a -F '#{session_id}:#{window_index}|#{@afox_fleet}|#{@role}|#{window_name}' | awk -F'|' "$OWNED_AWK" | awk -v s="$SESS:" 'substr($1,1,length(s))!=s')"
+OTHERS="$(tmux list-panes -a -F '#{session_id}:#{window_index}|#{@afox_fleet}|#{@role}|#{window_name}' | awk -F'|' "$OWNED_AWK" | awk -v s="$SESS:" 'substr($1,1,length(s))!=s')"
 if [ -n "$OTHERS" ]; then
   echo "note: other fleet windows still running (${#NAMES} agent sessions each):"
   echo "$OTHERS" | sed 's/^/  /'
