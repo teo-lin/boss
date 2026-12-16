@@ -1,0 +1,43 @@
+qualify/adoption-row1.mjs
+  s_f58c0d0d350d46::t_ba62dc4eb81290 342-344
+  s_f58c0d0d350d46::t_61555af2e6c7c1 5
+  s_f58c0d0d350d46::t_bdd32212dea632 340-341
+qualify/kandev-lib.mjs
+  s_f58c0d0d350d46::t_1bb83f6a30987c 91-96,99
+  s_f58c0d0d350d46::t_0ba19dd3d46dd9 49-50
+  s_f58c0d0d350d46::t_a9a2cecea24796 159-162
+  s_f58c0d0d350d46::t_3ac2b2e26cfffa 124
+qualify/adoption-row2.mjs
+  s_f58c0d0d350d46::t_564edd38ef4727 12
+  s_f58c0d0d350d46::t_50bfe50ac4c7f6 195-196
+  s_f58c0d0d350d46::t_beb3cca23a914f 4
+  s_f58c0d0d350d46::t_c56104cd412bb8 254
+  s_f58c0d0d350d46::t_567e709b073f61 258
+  s_f58c0d0d350d46::t_73950368873f60 278
+qualify/adoption-lib.mjs
+  s_f58c0d0d350d46::t_61f7765933214e 88-94,96-99
+  s_f58c0d0d350d46::t_b7245048d5cfc5 4
+PLAN.md
+  s_f58c0d0d350d46::t_97ba2c62a764e6 964
+qualify/kandev-bookshelf.mjs
+  s_f58c0d0d350d46::t_7dffbb850fc622 358-363
+  s_f58c0d0d350d46::t_6ceef3bc2c82f8 86
+  s_f58c0d0d350d46::t_e376c9abc1e555 125-126
+  s_f58c0d0d350d46::t_7e81ce60a8d75c 378,381
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "64999e883e9090ec1ba9f6c7871890f9bcf98c5f",
+  "prompts": {},
+  "sessions": {
+    "s_f58c0d0d350d46": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "b586cf46-75de-4fd7-a017-c2ba9e0fa67e",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "teolin <85103697+teo-lin@users.noreply.github.com>"
+    }
+  }
+}
