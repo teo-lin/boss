@@ -1,0 +1,22 @@
+.claude/settings.json
+  h_bb5b6ae6cae766 1-15
+.cursor/hooks.json
+  h_bb5b6ae6cae766 1-20
+.cursor/rules/beads.mdc
+  h_bb5b6ae6cae766 1-67
+AGENTS.md
+  h_bb5b6ae6cae766 1-128
+CLAUDE.md
+  h_bb5b6ae6cae766 1-77
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "91a983667234370d96812fede8d80df26f21e4e0",
+  "prompts": {},
+  "humans": {
+    "h_bb5b6ae6cae766": {
+      "author": "teolin <85103697+teo-lin@users.noreply.github.com>"
+    }
+  }
+}
