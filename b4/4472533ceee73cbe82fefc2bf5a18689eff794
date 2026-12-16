@@ -1,0 +1,51 @@
+qualify/acp-recorder.mjs
+  s_f58c0d0d350d46::t_0813ec65a4a8ec 2,9
+qualify/adoption-row2.mjs
+  s_f58c0d0d350d46::t_2d546c9ee0b6c1 25-27,44,151,153-155,188,202,204,240
+  s_f58c0d0d350d46::t_c45a31fb44ec84 245
+  s_f58c0d0d350d46::t_dd4dc57a486c0d 104
+  s_f58c0d0d350d46::t_5687befc1f6c15 1-22,24,28-43,45-103,105-112,114-150,152,156,158-187,189-201,203,205-239,241-244,246-247,249-263
+  s_f58c0d0d350d46::t_1d5efc83db832e 23,113,157,248
+qualify/kandev-bookshelf.mjs
+  s_f58c0d0d350d46::t_b05e1f6d60db59 59-60
+  s_f58c0d0d350d46::t_53b7b293988171 83,173
+  s_f58c0d0d350d46::t_fd8d3652a5b5a3 31,38,42
+qualify/adoption-lib.mjs
+  s_f58c0d0d350d46::t_6673eb2858e8f4 1
+  s_f58c0d0d350d46::t_6b0a12a52aa2d8 95
+  s_f58c0d0d350d46::t_a1c9fc199ea614 2-94,96-144,155,157-170,201
+  s_f58c0d0d350d46::t_e3b3b0a273c845 145-154,156
+  s_f58c0d0d350d46::t_34de00cfa0f599 171-200
+qualify/fake-acp-agent.mjs
+  s_f58c0d0d350d46::t_2f6113e2631802 64
+  s_f58c0d0d350d46::t_3870ec8e23438b 37
+  s_f58c0d0d350d46::t_f2ff0a15344800 192-194
+  s_f58c0d0d350d46::t_312c33536edcb8 33-34,36
+PLAN.md
+  s_f58c0d0d350d46::t_d1e5d695a3015f 1660
+  s_f58c0d0d350d46::t_0182efb90ea22d 917
+  s_f58c0d0d350d46::t_31b5a617fc95d0 1119
+  s_f58c0d0d350d46::t_c2ffdd4d0a9f6e 899-916,918-985
+qualify/adoption-row1.mjs
+  s_f58c0d0d350d46::t_4011263780c414 18,192
+  s_f58c0d0d350d46::t_cde6778bce6709 1-16,19,21-78,81-179,181-191,193-195,197-212,214-228,233-237,239-248,250-257,259-265
+  s_f58c0d0d350d46::t_9be00d5923582e 213
+  s_f58c0d0d350d46::t_fd7face4a7ea4f 17,20,180,196,229-232,238,249,258
+  s_f58c0d0d350d46::t_7054191e7659e0 79-80
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "b44472533ceee73cbe82fefc2bf5a18689eff794",
+  "prompts": {},
+  "sessions": {
+    "s_f58c0d0d350d46": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "b586cf46-75de-4fd7-a017-c2ba9e0fa67e",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "teolin <85103697+teo-lin@users.noreply.github.com>"
+    }
+  }
+}
