@@ -2,7 +2,7 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { descendants, descendantsIn, killCommand, parseCreationDate, parseProcStat, parseStartTimes, processTableCommand, startedAt, startTimeCommand, stopTree, windowsTreeIn } from './acp.mjs'
+import { descendants, descendantsIn, killCommand, parseCreationDate, parseProcStat, parseStartTimes, processTableCommand, startedAt, startTimeCommand, stopProblems, stopTree, windowsTreeIn } from './acp.mjs'
 
 test('descendants are found through a parent line that has no args', () => {
   const table = '  10     1    10 afox-worker\n  11    10    10\n  12    11    12 sleep 600\n  13     1    13 other'
@@ -20,7 +20,7 @@ test('on Windows, each process is stopped alone with taskkill /PID /F, never /T,
   const [cmd, args] = processTableCommand()
   assert.equal(cmd, 'powershell')
   assert.deepEqual(args.slice(0, 3), ['-NoProfile', '-NonInteractive', '-Command'])
-  assert.match(args[3], /^Get-CimInstance Win32_Process \| /)
+  assert.match(args[3], /^\[Console\]::OutputEncoding = \[Text\.Encoding\]::UTF8; Get-CimInstance Win32_Process \| /)
   assert.match(args[3], /ProcessId, \$_\.ParentProcessId, \$t, \(\$_\.CommandLine -replace '\[\\r\\n\\t\]', ' '\)\) -join \[char\]9/)
   assert.doesNotMatch(args[3], /"/)
 })
@@ -35,7 +35,7 @@ test('on Windows, CreationDate is read in ISO 8601 and WMI formats, to the micro
   for (const bad of ['', 'garbage', '2026-13-17T09:30:00Z', '20261217093000+000', '2026-12-17 09:30:00', null]) assert.equal(parseCreationDate(bad), null, String(bad))
 })
 
-// Recorded shape of the Get-CimInstance output: pid, parent, CreationDate, command line, tab-separated.
+// Hand-written, in the expected shape of the Get-CimInstance output: pid, parent, CreationDate, command line, tab-separated.
 const T = '\t'
 const row = (pid, parent, created, args) => [pid, parent, created, args].join(T)
 const table = [
@@ -59,7 +59,7 @@ test('on Windows, a stale child that names a reused worker PID as its parent is 
 
 test('on Windows, a line that cannot be read fails safe: nothing below it is stopped, and it is reported', () => {
   const bad = table.replace(row(5000, 4242, '2026-12-17T09:30:01.0000000Z', 'node mcp-server.js'), row(5000, 4242, 'not a date', 'node mcp-server.js'))
-  assert.deepEqual(windowsTreeIn(bad, 4242), { kill: [], foreign: [{ pid: 3000, args: 'C:\\Tools\\backup.exe --daily' }], unverified: [{ pid: 5000, args: 'node mcp-server.js', reason: 'creation time unreadable' }], malformed: 0 })
+  assert.deepEqual(windowsTreeIn(bad, 4242), { root: { state: 'listed', created: parseCreationDate('2026-12-17T09:30:00.5000000Z') }, kill: [], foreign: [{ pid: 3000, args: 'C:\\Tools\\backup.exe --daily' }], unverified: [{ pid: 5000, args: 'node mcp-server.js', reason: 'creation time unreadable' }], malformed: 0 })
   const torn = table.replace(row(5000, 4242, '2026-12-17T09:30:01.0000000Z', 'node mcp-server.js'), '5000 4242 garbled')
   assert.deepEqual(windowsTreeIn(torn, 4242).kill, [])
   assert.equal(windowsTreeIn(torn, 4242).malformed, 1)
@@ -75,21 +75,63 @@ test('on Windows, a child created at the same instant as its parent is not selec
   assert.deepEqual(windowsTreeIn(cycle, 4242).kill, [7000])
 })
 
-test('on Windows, stopTree stops the worker and each verified descendant by PID, and leaves the stale child', () => {
+const WORKER_STARTED = Date.parse('2026-12-17T09:30:00.500Z') // as startedAt gives it from Get-Process
+const fakeRun = (list, kill = () => ({ status: 0 })) => {
   const calls = []
-  const run = (cmd, args) => { calls.push([cmd, args]); return cmd === 'powershell' ? { status: 0, stdout: table } : { status: 0 } }
-  const r = stopTree(4242, 'SIGTERM', true, run)
+  const run = (cmd, args) => { calls.push([cmd, args]); return cmd === 'powershell' ? list() : kill(args) }
+  return { calls, run }
+}
+const kills = (calls) => calls.slice(1).map(([, args]) => Number(args[1]))
+
+test('on Windows, a duplicate PID in the list is never trusted: nothing below it is selected', () => {
+  const staleRoot = row(4242, 77, '2026-12-01T00:00:00.0000000Z', 'old')
+  const tree = windowsTreeIn(table + staleRoot + '\r\n' + row(3500, 4242, '2026-12-05T00:00:00.0000000Z', 'stale') + '\r\n', 4242)
+  assert.equal(tree.root.state, 'listed twice')
+  assert.deepEqual(tree.kill, [])
+  const dupChild = windowsTreeIn(table + row(5000, 1, '2026-12-01T00:00:00.0000000Z', 'other') + '\r\n', 4242)
+  assert.deepEqual(dupChild.kill, [])
+  assert.deepEqual(dupChild.unverified.map((u) => [u.pid, u.reason]), [[5000, 'PID listed twice']])
+  assert.deepEqual(windowsTreeIn('﻿' + table, 4242).kill, [5000, 5001])
+})
+
+test('on Windows, stopTree stops the worker and each verified descendant by PID, and leaves the stale child', () => {
+  const { calls, run } = fakeRun(() => ({ status: 0, stdout: table }))
+  const r = stopTree(4242, 'SIGTERM', { windows: true, run, started: WORKER_STARTED })
   assert.deepEqual(calls.slice(1), [4242, 5000, 5001].map((p) => killCommand(p)))
   assert.ok(calls.every(([, args]) => !args.includes('/T')))
   assert.deepEqual(r.stopped, [4242, 5000, 5001])
+  assert.equal(stopProblems(r), null)
+  const pinned = fakeRun(() => ({ status: 0, stdout: table }))
+  assert.deepEqual(stopTree(4242, 'SIGTERM', { windows: true, run: pinned.run, pinned: true }).stopped, [4242, 5000, 5001])
 })
 
-test('on Windows, when the process list cannot be read, only the checked worker is stopped and the failure is reported', () => {
-  const calls = []
-  const run = (cmd, args) => { calls.push([cmd, args]); return cmd === 'powershell' ? { status: 1, stdout: table } : { status: 0 } }
-  const r = stopTree(4242, 'SIGKILL', true, run)
-  assert.deepEqual(calls.slice(1), [killCommand(4242)])
-  assert.equal(r.listFailed, true)
+test('on Windows, a worker whose start value no longer matches, or that cannot be checked, is not stopped, nor anything below it', () => {
+  for (const opts of [{ started: WORKER_STARTED + 1 }, {}]) {
+    const { calls, run } = fakeRun(() => ({ status: 0, stdout: table }))
+    const r = stopTree(4242, 'SIGKILL', { windows: true, run, ...opts })
+    assert.deepEqual(kills(calls), [])
+    assert.ok(stopProblems(r).workerUnverified, JSON.stringify(opts))
+  }
+  const twice = fakeRun(() => ({ status: 0, stdout: table + row(4242, 1, '2026-12-17T09:30:00.5000000Z', 'goose acp') }))
+  assert.equal(stopProblems(stopTree(4242, 'SIGKILL', { windows: true, run: twice.run, started: WORKER_STARTED })).workerUnverified, 'listed twice')
+  assert.deepEqual(kills(twice.calls), [])
+})
+
+test('on Windows, a failed or empty process list stops only the checked worker, and is reported', () => {
+  for (const list of [() => ({ status: 1, stdout: table }), () => ({ status: 0, stdout: ' \r\n' }), () => { throw new Error('no powershell') }]) {
+    const { calls, run } = fakeRun(list)
+    const r = stopTree(4242, 'SIGKILL', { windows: true, run, started: WORKER_STARTED })
+    assert.deepEqual(kills(calls), [4242])
+    assert.deepEqual(stopProblems(r), { worker: 4242, listFailed: true })
+  }
+})
+
+test('on Windows, a taskkill that fails or throws does not skip the rest, and is reported', () => {
+  const { calls, run } = fakeRun(() => ({ status: 0, stdout: table }), (args) => { if (args[1] === '4242') throw new Error('spawn failed'); return { status: args[1] === '5000' ? 128 : 0 } })
+  const r = stopTree(4242, 'SIGKILL', { windows: true, run, started: WORKER_STARTED })
+  assert.deepEqual(kills(calls), [4242, 5000, 5001])
+  assert.deepEqual(r.stopped, [5001])
+  assert.deepEqual(stopProblems(r), { worker: 4242, killFailed: [4242, 5000] })
 })
 
 test('on Windows, start times come from Get-Process in UTC, run without a shell', () => {
