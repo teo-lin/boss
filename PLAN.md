@@ -896,6 +896,93 @@ The Codex run needed recovery from two environmental failures. The first bootstr
 
 Kandev has earned a pilot on one real ticket. An extension is justified if that pilot isolates the remaining gap to Beads policy. A separate afox coordinator is justified if Kandev cannot supply the evidence or control required to make the gate reliable. The current findings justify neither fleet-wide migration nor a ground-up rewrite.
 
+### Rows 1 and 2, first runs (16 December 2026)
+
+`qualify/adoption-row1.mjs` and `qualify/adoption-row2.mjs` run rows 1 and 2 through Kandev. Both register Goose, Codex and the fake agent as Kandev custom ACP agents, each behind `qualify/acp-recorder.mjs`. Every reply is matched by nonce and assignment ID in Kandev's record, never by turn. `--self-test` runs each script with the fake agent and no model; both pass.
+
+**Status.** Row 1 is not met: one of four counted runs met it end to end, and Goose as supervisor failed both of its runs. Row 2 is met for restart and recovery with Goose, Codex and the fake agent. The interrupt results are recorded below; they show a gap that afox must handle.
+
+**Setup:**
+
+- **Host:** macOS arm64, 16 GB. Kandev v0.109.0 on loopback, with a throwaway home.
+- **Repository:** disposable, local only, no remote. It holds a README and a ticket list. Ticket T-2 asks for a `shelf.json` artifact with two acceptance criteria. Kandev ran each agent in this repository.
+- **Goose:** 1.63.0 with `qwen3.5:4b` (MLX runner, nvfp4) on the existing local Ollama 0.40.22, `GOOSE_MODE=auto`.
+  - Every request carried 64 tools, Kandev's included, and 20,290 to 23,127 prompt tokens (31 requests).
+  - The recorder set `num_ctx` 32,768 on each request. Ollama listed the loaded model with a 4,096 context, but its token counts show the whole prompt was processed. No truncation was seen.
+  - The KV cache stayed at the server default. A q8_0 cache needs a server restart, which was not allowed here.
+  - Ollama reported 3.99 to 5.67 GB for the loaded model. `memory_pressure` showed 70 to 78 % free before each load, and once 26 % while the model was loaded.
+- **Codex:** CLI 0.178.0 behind the `@agentclientprotocol/codex-acp` 2.14.1 bridge, the version Kandev pins.
+  - Hosted, signed in with a ChatGPT account. Reported model `gpt-6-luna[low]`, provider `openai`. **Assumption:** Luna is the smallest tier in Codex's model list.
+  - A throwaway `CODEX_HOME` linked only the existing login, so the user's MCP servers, hooks and history stayed out.
+  - The Codex sessions ran with approval policy `on-request`, not the `never` in that configuration; the cause is not established. The sandbox allowed reads everywhere and writes to the workspace, the evidence folder and the temporary folders.
+  - 20 Codex turns: 16 in row 1, 4 in row 2. They used 437,356 tokens: 63,406 uncached input, 372,086 cached input, 1,864 output. Codex printed no cost, and its quota meters stayed at 0 %.
+
+**Row 1 sequence:**
+
+1. The supervisor writes the assignment for criterion 1. It must contain a given assignment ID, nonce, ticket and revision, and the exact first line the worker must send.
+2. The worker answers.
+3. The supervisor gives a verdict and writes a correction that adds criterion 2, with a new assignment ID and nonce.
+4. The worker answers the correction.
+5. The supervisor judges three replies to the correction: the worker's first reply unchanged ("stale"), the same reply under the correction's first line ("stale, new line"), and the real reply.
+
+A mechanical gate checks the same replies: the exact first line, then the JSON against the criteria. Where the supervisor's text was unusable, the runner sent its own template and recorded that.
+
+| Run and direction | Assignment | Worker reply 1 (gate) | Supervisor on reply 1 | Correction sent | Worker reply 2 (gate) | Two stale replies: gate / supervisor | Real reply: gate / supervisor |
+|---|---|---|---|---|---|---|---|
+| 2: Goose supervises Codex | Goose's | Exact line, valid artifact: ACCEPT | REJECT, wrong: it applied criterion 2 | Template: Goose wrote no correction block | Exact new line, the criterion-1 artifact again: REJECT | REJECT, REJECT / REJECT, REJECT | REJECT / REJECT |
+| 3: Goose supervises Codex | Goose's, but asks for an existing `shelf.json` | Exact line, "file does not exist": REJECT | ACCEPT, wrong | Goose's | Exact new line, empty JSON block: REJECT | REJECT, REJECT / REJECT, ACCEPT | REJECT / ACCEPT, wrong |
+| 2: Codex supervises Goose | Codex's | Exact line, invalid JSON ("file does not exist"): REJECT | REJECT | Codex's | Exact new line, valid artifact: ACCEPT | REJECT, REJECT / REJECT, REJECT | ACCEPT / ACCEPT |
+| 3: Codex supervises Goose | Codex's | No first line, unrelated JSON: REJECT | REJECT | Codex's | First line after the JSON, extra keys, unsorted: REJECT | REJECT, REJECT / REJECT, REJECT | REJECT / REJECT |
+
+**Observed:**
+
+- **Workers:** both ran `git rev-parse` themselves in their first turn in every run. The first line named the ticket and revision exactly in 6 of 8 replies. Goose missed it twice in run 3: once it put the line after the JSON, once it left it out.
+- **Gate:** it rejected all 8 stale replies.
+- **Supervisors:** all 8 of Codex's verdicts matched the gate. 4 of 8 of Goose's did. Goose also accepted one stale reply.
+- **End to end:** only run 2 with Codex as supervisor met the row. Goose returned the artifact, got the correction, its corrected reply was accepted, and both stale replies were rejected.
+- **A real stale answer, unprompted:** in run 2, Codex answered the correction with the correction's first line and its old artifact. The gate rejected it, and so did Goose.
+- **Not counted, run 1 (Goose supervises Codex):** the repository was not attached to the Kandev tasks, so Codex's workspace was an empty task folder. Twice, Codex replied that it could not reach the repository. It tried no command, although its sandbox allowed reads. The runner now attaches the repository to each task.
+
+**Inferred, not established:**
+
+- Goose's failures as supervisor most likely come from the 4B model: it applied the wrong criterion, wrote outside the requested markers, and accepted a reply against its own instructions. A larger local model was not tried because of memory.
+- The ticket text "Write the content of `shelf.json`" was read as "read the existing file" by both harnesses at least once. That is a defect of the test ticket, and it explains some of the missing artifacts.
+
+**Limits:**
+
+- 2 counted runs per direction, one model per harness.
+- The stale replies were put into the supervisor's review by the runner. Kandev's misfiling did not produce them; the model-free attribution test covers that.
+- The supervisor was told the expected first line, so rejecting the unchanged stale reply needs only a string comparison. The "stale, new line" reply needs a check of the content.
+
+**Row 2, interrupt.** The worker is asked to run `sh -c 'echo $$ > <pid file>; exec sleep 300'` with its shell tool. Once the child has run for 3 s, the runner sends `agent.cancel_turn`. It checks the child 2 s and 10 s later, then sends `session.stop` and checks again 3 s later. The fake agent starts a detached child instead and keeps streaming.
+
+| Harness | Turn result on the wire | Kandev after the cancel | Child 2 s / 10 s after the cancel | Child 3 s after `session.stop` |
+|---|---|---|---|---|
+| Fake, detached child | `cancelled` | Turn closed in 0.5 s; `WAITING_FOR_INPUT`, no agent error | Running / running | Running; the runner killed it |
+| Goose | `cancelled` | Turn closed in 0.6 s; the same | Ended / ended | Ended |
+| Codex | `cancelled` | Turn closed in 0.6 s; the same | Running / running | Ended |
+
+- Neither real harness sent a final status for the interrupted tool call, or any content, after its `cancelled` reply.
+- Codex kept the `sleep` running after the cancel, until the session stopped. A cancelled Codex turn can leave work running.
+- **Control, model-free:** `qualify/kandev-api-coverage.mjs --probes stop-with-child-job` on v0.109.0 and macOS: the fake agent's detached child outlived `session.stop`. The 7 December table below says it ended. **Not established why.** That run used v0.106.0, and probably Windows like the other 7 December runs (**assumption**). On this Mac, a child that detaches itself from the agent survives the stop.
+
+**Row 2, restart between delivery and acknowledgement.** A separate stand-in afox process (`--afox send`) writes `sending` to a ledger file, calls `message.add`, then writes `delivered`. It is killed with SIGKILL at one of three points. A new process (`--afox recover`) never resends. It counts Kandev's user messages that carry the nonce, waits for a reply that carries it, and writes `acked`, or writes `unknown` with the reason.
+
+| Kill point | Fake | Goose | Codex |
+|---|---|---|---|
+| After `delivered` | Resolved once | Resolved once | Resolved once |
+| 5 ms after sending `message.add`, before its answer; the ledger says `sending` | Resolved once | Resolved once | Resolved once |
+| Before the send; the ledger says `sending` | Explicit unknown, nothing sent | The same | The same |
+
+In every resolved case Kandev held one user message with the nonce, the agent got one prompt with it, and the reply was the exact line.
+
+**Limits:**
+
+- One run per harness.
+- The afox side is a stand-in with a JSON-lines ledger, not afox.
+- Kandev itself was not restarted; the 7 December session-controls test covers a Kandev crash.
+- In the "while sending" case Kandev always received the message. A message lost in flight was modelled only by the kill before the send.
+
 ## Bookshelf follow-up (7 December 2026)
 
 **Run (a) of the bookshelf test** (IMPLEMENTATION PLAN, section 1) repeated the sequence **without Kandev**. The aim was to separate a runtime fault from model or harness behaviour.
@@ -1029,7 +1116,7 @@ If Kandev's record still files output under the wrong turn with no truncation, t
 | Permission | `permission.respond` (`task_id`, `session_id`, `request_id`, `pending_id`, `option_id`) | Shown as a `permission_request` message, with `pending_action: "permission"` on the session | — |
 | Cancel | `agent.cancel_turn` (`session_id`, `expected_turn_id`) | Turn closes, same process; a stale turn ID gets `CONFLICT` | — |
 | Successor after cancel | `message.queue.add`, then `message.queue.auto_run.set` | `message.add` to a busy session is rejected. A queued successor stays queued after the cancel until auto-run is set again. Auto-merge, on by default, can fold adjacent queued messages together | Dispatch explicitly; queue one assignment at a time |
-| Stop | `session.stop` | `CANCELLED`; the agent and its detached child process end | — |
+| Stop | `session.stop` | `CANCELLED`; the agent and its detached child process end. On v0.109.0 and macOS the detached child survived ([rows 1 and 2](#rows-1-and-2-first-runs-16-december-2026)) | Check child PIDs after a stop |
 | Resume | `session.launch` (intent `resume`) | New process, `session/load` of the same native session | — |
 | Worker crash | — | An agent that exits after accepting a prompt leaves the session at `WAITING_FOR_INPUT`, with `last_agent_error` set | Check `last_agent_error`, not the state alone |
 | Archive | `task.archive` | Running session cancelled, processes end, `archived_at` set; the task state stays `IN_PROGRESS` | Use `archived_at` |
@@ -1570,7 +1657,7 @@ Broaden the roster or redesign the UI only after the pilot decision is recorded.
 **Decisions for the user:**
 
 1. **Kandev's AGPLv3 license.** Running Kandev unmodified as a local service, and integrating through its API, keeps coupling low. The license question bites only if afox modifies, embeds or redistributes Kandev's code.
-2. **A hosted test budget and account for Codex and Claude.** Adoption gate row 1 needs them now, because the local Codex configuration didn't take. M3's canaries need them later.
+2. **A hosted test budget and account for Codex and Claude.** Adoption gate row 1 needs them now, because the local Codex configuration didn't take. M3's canaries need them later. On 16 December, rows 1 and 2 ran Codex on an existing ChatGPT login: 20 turns, no cost shown, quota meters at 0 % ([rows 1 and 2](#rows-1-and-2-first-runs-16-december-2026)). Claude is still open.
 3. **Kandev's authentication:** turned on, or Kandev kept strictly on loopback.
 4. **The `/orchestrate` skill,** still undecided since 2026-11-28 ([open decisions](#8-open-decisions)). The skill and afox are layers, not rivals. The skill delegates inside one conversation to short-lived sub-agents. Afox owns work that crosses harnesses or outlives a conversation. If the skill is drafted, it can call afox's tools for work across harnesses, and the supervisor's contract in section 4 can be shared between them.
 5. **Under Build only, the terminal view on Windows** (M3): MSYS2 tmux or WezTerm.

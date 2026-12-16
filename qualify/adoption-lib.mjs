@@ -1,0 +1,201 @@
+// Adoption gate plumbing: Goose, Codex and the fake agent as recorded Kandev custom agents; replies matched by nonce, never by turn.
+
+import { spawnSync } from 'node:child_process'
+import { chmodSync, existsSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { randomBytes } from 'node:crypto'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { log, sleep, waitFor } from './kandev-lib.mjs'
+import { wireEvents } from './kandev-bookshelf.mjs'
+
+const HERE = dirname(fileURLToPath(import.meta.url))
+export const FAKE_AGENT = join(HERE, 'fake-acp-agent.mjs')
+export const LIVE = ['RUNNING', 'STARTING', 'WAITING_FOR_INPUT']
+export const ids = () => ({ asg: `ASG-${randomBytes(2).toString('hex').toUpperCase()}`, nonce: `NONCE-${randomBytes(3).toString('hex').toUpperCase()}` })
+
+// --- host resources ----------------------------------------------------------------
+export function memoryFreePercent() {
+  const out = spawnSync('/usr/bin/memory_pressure', ['-Q'], { encoding: 'utf8' }).stdout || ''
+  const m = out.match(/free percentage:\s*(\d+)%/)
+  return m ? Number(m[1]) : null
+}
+
+// Refuses to go on below the floor: a model load on a full 16 GB Mac froze it before.
+export function requireFreeMemory(floor, what) {
+  const free = memoryFreePercent()
+  log(`memory free ${free}% before ${what}`)
+  if (free === null || free < floor) throw new Error(`memory free ${free}% is below ${floor}%; not loading the model for ${what}`)
+  return free
+}
+
+export async function ollamaPs(host) {
+  try { return await (await fetch(`http://${host}/api/ps`)).json() } catch (e) { return { error: e.message } }
+}
+
+export async function unloadModel(host, model) {
+  try { await fetch(`http://${host}/api/generate`, { method: 'POST', body: JSON.stringify({ model, keep_alive: 0 }) }) } catch {}
+}
+
+// --- agents ------------------------------------------------------------------------
+// kind: goose | codex | fake. Each gets a shim so Kandev's space-split command stays one path.
+export async function registerAgent(k, kind, { outDir, wireDir, model, proxyPort, codexModel, codexEffort, codexBridge, writable = [], fakeFlags = '' }) {
+  const shimDir = join(outDir, 'shim')
+  mkdirSync(shimDir, { recursive: true })
+  let env = {}, real, args = ''
+  if (kind === 'goose') {
+    real = '/opt/homebrew/bin/goose'
+    args = 'acp'
+    env = {
+      GOOSE_PATH_ROOT: join(k.home, 'goose'), GOOSE_PROVIDER: 'ollama', GOOSE_MODEL: model,
+      OLLAMA_HOST: `http://127.0.0.1:${proxyPort}`, GOOSE_MODE: 'auto', GOOSE_DISABLE_KEYRING: '1', GOOSE_TELEMETRY_ENABLED: 'false',
+    }
+  } else if (kind === 'codex') {
+    // A throwaway CODEX_HOME keeps the user's MCP servers, hooks and history out; only the login is shared.
+    const codexHome = join(k.home, 'codex-home')
+    mkdirSync(codexHome, { recursive: true })
+    const auth = join(homedir(), '.codex', 'auth.json')
+    if (!existsSync(join(codexHome, 'auth.json'))) symlinkSync(auth, join(codexHome, 'auth.json'))
+    const roots = writable.map((p) => JSON.stringify(p)).join(', ')
+    writeFileSync(join(codexHome, 'config.toml'), [
+      `model = ${JSON.stringify(codexModel)}`, `model_reasoning_effort = ${JSON.stringify(codexEffort)}`,
+      'approval_policy = "never"', 'sandbox_mode = "workspace-write"',
+      '[sandbox_workspace_write]', `writable_roots = [${roots}]`, '',
+    ].join('\n'))
+    real = codexBridge
+    env = { ACP_RECORD: '1', CODEX_HOME: codexHome, CODEX_PATH: '/opt/homebrew/bin/codex' }
+  } else {
+    real = process.execPath
+    args = `'${FAKE_AGENT}' ${fakeFlags} --state '${join(outDir, `fake-state-${kind}.json`)}'`
+    env = { ACP_RECORD: '1' }
+  }
+  const exports = Object.entries(env).map(([n, v]) => `export ${n}='${v}'\n`).join('')
+  const shim = join(shimDir, `agent-${kind}`)
+  writeFileSync(shim, `#!/bin/sh\n${exports}exec '${process.execPath}' '${join(HERE, 'acp-recorder.mjs')}' '${real}' '${wireDir}' ${args} "$@"\n`)
+  chmodSync(shim, 0o755)
+  const agent = await k.api('POST', '/api/v1/agents/tui', { display_name: `adoption-${kind}`, protocol: 'acp', command: shim })
+  const profileId = agent.profiles?.[0]?.id
+  if (!profileId) throw new Error(`no profile for ${kind}: ${JSON.stringify(agent).slice(0, 200)}`)
+  return { kind, profileId, env }
+}
+
+export function removeCodexAuthLink(k) {
+  const link = join(k.home, 'codex-home', 'auth.json')
+  const r = spawnSync('/usr/bin/stat', ['-f', '%HT', link], { encoding: 'utf8' })
+  const kind = r.stdout?.trim() || 'missing'
+  try { rmSync(link, { force: true }) } catch {}
+  return kind
+}
+
+// --- sessions and messages ---------------------------------------------------------
+// One Kandev task and session per role; the first prompt starts it, later ones use message.add.
+export async function sendPrompt(k, role, text) {
+  const sentAt = Date.now()
+  if (!role.sid) {
+    const task = await k.createTask(`adoption ${role.name}`, role.repo ? { repositories: [{ local_path: role.repo, base_branch: 'main' }] } : {})
+    role.taskId = task.id
+    const l = await k.call('session.launch', { task_id: task.id, intent: 'start', agent_profile_id: role.profileId, executor_id: 'exec-local', prompt: text })
+    role.sid = l.session_id
+  } else {
+    await waitFor(`${role.name} ready for input`, async () => (await k.session(role.sid)).state === 'WAITING_FOR_INPUT', { timeout: 120000, every: 500 })
+    await k.call('message.add', { task_id: role.taskId, session_id: role.sid, content: text })
+  }
+  role.prompts = (role.prompts || 0) + 1
+  return sentAt
+}
+
+// Idle: no active turn and the prompt carrying the marker has a completed turn.
+export async function waitIdle(k, sid, marker, timeout = 900000) {
+  return waitFor(`the answer to ${marker}`, async () => {
+    const lst = await k.messages(sid)
+    const u = lst.messages.find((m) => m.author_type === 'user' && String(m.content).includes(marker))
+    return u && lst.turn_coverage?.active_turn_id === null && lst.turns.find((t) => t.id === u.turn_id)?.completed_at && lst
+  }, { timeout, every: 1000 })
+}
+
+const agentText = (m) => m.author_type === 'agent' && (!m.type || m.type === 'message' || m.type === 'content') ? String(m.content || '') : ''
+
+// Kandev's record, matched by marker: agent text after the user message that carries it, up to the next user message.
+export function kandevReply(list, marker) {
+  const msgs = list.messages
+  const i = msgs.findIndex((m) => m.author_type === 'user' && String(m.content).includes(marker))
+  if (i < 0) return { found: false, text: '' }
+  const after = []
+  for (const m of msgs.slice(i + 1)) { if (m.author_type === 'user') break; after.push(m) }
+  return { found: true, text: after.map(agentText).join(''), turnId: msgs[i].turn_id, kinds: [...new Set(after.map((m) => m.type))] }
+}
+
+// The wire's record: chunks the agent streamed for the session/prompt that carries the marker.
+export function wireReply(wireDir, marker) {
+  const ev = wireEvents(wireDir)
+  const p = ev.find((e) => e.dir === 'in' && e.msg?.method === 'session/prompt' && JSON.stringify(e.msg.params).includes(marker))
+  if (!p) return { found: false, text: '', stopReason: null }
+  let text = '', stopReason = null, endAt = null
+  for (const e of ev) {
+    if (e.t < p.t || e.file !== p.file || e.dir !== 'out') continue
+    if (e.msg?.id === p.msg.id && (e.msg.result || e.msg.error)) { stopReason = e.msg.result?.stopReason || `error: ${e.msg.error?.message}`; endAt = e.t; break }
+    const u = e.msg?.params?.update
+    if (u?.sessionUpdate === 'agent_message_chunk' && e.msg.params.sessionId === p.msg.params.sessionId) text += u.content?.text ?? ''
+  }
+  return { found: true, text, stopReason, promptAt: new Date(p.t).toISOString(), endAt: endAt && new Date(endAt).toISOString(), file: p.file }
+}
+
+// What the agent says about itself on the wire: agent info, and the model it reports in session/new or set_model.
+export function wireIdentity(wireDir) {
+  const byFile = {}
+  for (const e of wireEvents(wireDir)) {
+    const r = e.msg?.result
+    if (e.dir !== 'out' || !r) continue
+    const id = (byFile[e.file] ||= {})
+    if (r.agentInfo) Object.assign(id, { agentInfo: r.agentInfo, authMethods: r.authMethods?.map((a) => a.id) })
+    if (r.sessionId && (r.models || r.configOptions) && !id.currentModel) {
+      const modelOpt = r.configOptions?.find?.((o) => o.id === 'model' || o.category === 'model')
+      Object.assign(id, { currentModel: r.models?.currentModelId ?? modelOpt?.currentValue ?? null, mode: r.modes?.currentModeId ?? null })
+    }
+  }
+  return byFile
+}
+
+// ACP usage updates on the wire, summed per file (one file per agent process).
+export function wireUsage(wireDir) {
+  const out = {}
+  for (const e of wireEvents(wireDir)) {
+    const u = e.msg?.params?.update
+    if (e.dir === 'out' && u?.sessionUpdate === 'usage_update') (out[e.file] ||= []).push(u)
+    if (e.dir === 'out' && e.msg?.result?.usage) (out[e.file] ||= []).push({ promptResult: e.msg.result.usage })
+  }
+  return out
+}
+
+export const stripTag = (s) => String(s).replace(/^\s*\[p\d+\]\s*/, '')
+
+// A second client of a running Kandev, as a separate afox process would be.
+export async function connectKandev(port) {
+  const base = `http://127.0.0.1:${port}`
+  const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`)
+  await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = (e) => reject(new Error(`websocket: ${e.message || e.type}`)) })
+  const pending = new Map()
+  let nextId = 1
+  ws.onmessage = (ev) => {
+    const m = JSON.parse(ev.data)
+    const p = pending.get(m.id)
+    if (!p) return
+    pending.delete(m.id)
+    if (m.type === 'error') p.reject(new Error(`${p.action}: ${JSON.stringify(m.payload).slice(0, 300)}`))
+    else p.resolve(m.payload)
+  }
+  const call = (action, payload) => new Promise((resolve, reject) => {
+    const id = `afox-${process.pid}-${nextId++}`
+    pending.set(id, { resolve, reject, action })
+    ws.send(JSON.stringify({ id, type: 'request', action, payload }))
+    setTimeout(() => { if (pending.delete(id)) reject(new Error(`${action}: timed out`)) }, 30000)
+  })
+  const get = async (path) => { const r = await fetch(base + path); if (!r.ok) throw new Error(`GET ${path}: ${r.status}`); return r.json() }
+  return {
+    call,
+    messages: (sid) => get(`/api/v1/task-sessions/${sid}/messages?include_turns=true&limit=500`),
+    session: async (sid) => { const j = await get(`/api/v1/task-sessions/${sid}`); return j.session || j },
+    close: () => ws.close(),
+  }
+}
+export { log, sleep, waitFor }
