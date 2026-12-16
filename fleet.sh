@@ -116,12 +116,12 @@ fi
 
 typeset -A CFG
 typeset -a NAMES PROMPTS TOOLS CMDS TOOLFLAGS BINS MODELS STYLES STANDDOWNS HELD SIDS PANES
-# US (0x1f), not tab: tab is IFS whitespace, so zsh collapses runs of it and one
-# empty field (a provider with no tools_flag) shifts every field after it.
 ROLES_RC=0
 ROLES_OUT="$(node "$DIR/roles.mjs" "$ROLES_FILE")" || ROLES_RC=$?
 # Killed by a signal (an INT before the traps below exist): there is no error above to point at.
 (( ROLES_RC <= 128 )) || exit $ROLES_RC
+(( ROLES_RC == 0 )) || { echo "roles.mjs produced no roles (see error above)" >&2; exit $ROLES_RC }
+# US (0x1f), not tab: zsh collapses runs of IFS whitespace, so an empty field would shift the rest.
 while IFS=$'\x1f' read -r kind key val tools cmd toolflag bin model style standdown; do
   case "$kind" in
     CFG)  CFG[$key]="$val" ;;
@@ -192,26 +192,25 @@ fi
 # -d throughout so panes do not steal focus while the window is being built.
 for i in {1..${#NAMES}}; do
   # Split-and-insert, not ${cmd//…}: substitution would reinterpret the
-  # backslashes ${(q)…} just added.
+  # quoting ${(qq)…} just added.
   tpl="${CMDS[$i]}"
-  # Quote every value inserted: an unquoted config_dir with a space breaks the
-  # command, and one with a `;` extends it.
+  # Quote every value inserted, in POSIX single quotes: (q) writes $'\200', which dash garbles.
   # Guard on presence: %%/# against an absent placeholder both return the whole
   # template, which would silently duplicate the command instead of failing.
   if [[ "$tpl" == *'{config_dir}'* ]]; then
-    tpl="${tpl%%\{config_dir\}*}${(q)CFG[config_dir]}${tpl#*\{config_dir\}}"
+    tpl="${tpl%%\{config_dir\}*}${(qq)CFG[config_dir]}${tpl#*\{config_dir\}}"
   fi
   # Only claude takes a session id; the others have no flag for one, so cost.mjs
   # matches their logs by repo and start time instead.
   if [[ "$tpl" == *'{role}'* ]]; then
-    tpl="${tpl%%\{role\}*}${(q)NAMES[$i]}${tpl#*\{role\}}"
+    tpl="${tpl%%\{role\}*}${(qq)NAMES[$i]}${tpl#*\{role\}}"
   fi
   sid=""
   if [[ "$tpl" == *'{session_id}'* ]]; then
     # node, not uuidgen: uuidgen ships with neither Git Bash nor MSYS2, and a
     # dying pane command takes the whole window with it silently.
     sid="$(node -e 'process.stdout.write(require("crypto").randomUUID())')"
-    tpl="${tpl%%\{session_id\}*}${(q)sid}${tpl#*\{session_id\}}"
+    tpl="${tpl%%\{session_id\}*}${(qq)sid}${tpl#*\{session_id\}}"
   fi
   SIDS+=("$sid")
   held=0
@@ -224,7 +223,7 @@ for i in {1..${#NAMES}}; do
       brief='"$1"'
     else
       full="${PROMPTS[$i]}${STANDDOWNS[$i]:+ ${STANDDOWNS[$i]}}"
-      brief="${(q)full}"
+      brief="${(qq)full}"
     fi
     tpl="${tpl%%\{prompt\}*}${brief}${tpl#*\{prompt\}}"
   fi
@@ -232,13 +231,13 @@ for i in {1..${#NAMES}}; do
   # An empty list must drop the flag, not pass an empty argument.
   if [ -n "${TOOLS[$i]}" ] && [ -n "${TOOLFLAGS[$i]}" ]; then
     tf="${TOOLFLAGS[$i]}"
-    cmd="$cmd ${tf%%\{tools\}*}${(q)TOOLS[$i]}${tf#*\{tools\}}"
+    cmd="$cmd ${tf%%\{tools\}*}${(qq)TOOLS[$i]}${tf#*\{tools\}}"
   fi
   # Held panes run hold.sh instead of the provider: the brief is composed but the
   # provider process is not started, so there is no first turn to stand down from.
   if (( held )); then
     HELD+=(1)
-    cmd="${(q)HOLD_SH} ${(q)NAMES[$i]} ${(q)cmd} ${(q)PROMPTS[$i]} ${(q)STANDDOWNS[$i]}"
+    cmd="${(qq)HOLD_SH} ${(qq)NAMES[$i]} ${(qq)cmd} ${(qq)PROMPTS[$i]} ${(qq)STANDDOWNS[$i]}"
   else
     HELD+=(0)
   fi
@@ -254,7 +253,8 @@ for i in {1..${#NAMES}}; do
   if (( i == 1 )); then
     # Marked in the same tmux call, so no signal can leave an unmarked window; "=" takes only the exact name.
     building="$SESS:=$WIN-build-$$"
-    ids="$(tmux new-window -dP -F '#{window_id} #{pane_id}' -c "$REPO" -t "$SESS" -n "$WIN-build-$$" "$cmd" \; \
+    # sh and -c as separate arguments: tmux runs one string with default-shell, and fish cannot parse the provider case or if.
+    ids="$(tmux new-window -dP -F '#{window_id} #{pane_id}' -c "$REPO" -t "$SESS" -n "$WIN-build-$$" sh -c "$cmd" \; \
       set-option -w -t "$building" @afox_fleet 1 \; rename-window -t "$building" "$WIN")"
     NEW_WIN="${ids%% *}"
     PANES+=("${ids#* }")
@@ -262,7 +262,7 @@ for i in {1..${#NAMES}}; do
     # Split the pane just created, not the window: targeting the window splits
     # whichever pane is active (always pane 0 under -d), which inserted each new
     # pane ahead of the previous one and reversed the order roles.yml declares.
-    PANES+=("$(tmux split-window -dP -F '#{pane_id}' -c "$REPO" -t "${PANES[$((i - 1))]}" "$cmd")")
+    PANES+=("$(tmux split-window -dP -F '#{pane_id}' -c "$REPO" -t "${PANES[$((i - 1))]}" sh -c "$cmd")")
     # Halving the newest pane each time ran out of rows at 80x24 by the fifth role.
     tmux select-layout -t "$NEW_WIN" tiled
   fi
