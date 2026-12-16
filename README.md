@@ -102,7 +102,7 @@ Requires tmux, node and zsh with the `zsh/system` module (`fleet.sh` is a zsh sc
 
 The `fleet` function is added for zsh, bash and fish only. PowerShell is out of scope — tmux has no native Windows build; under WSL this works unchanged.
 
-Aliases and functions from `.zshrc` **do** work in tmux panes: `default-command` is empty, so tmux starts `/bin/zsh` as a login shell. They are missing only when a command string is passed to `new-window`/`split-window`, which tmux runs via `sh -c`.
+Aliases and functions from `.zshrc` **do** work in tmux panes: `default-command` is empty, so tmux starts `/bin/zsh` as a login shell. They are missing in fleet panes: `fleet.sh` passes `sh -c '<command>'` to `new-window`/`split-window` as separate arguments, so tmux starts `sh` directly. A single command string would go to tmux's `default-shell` instead (zsh, or fish, which cannot parse the provider commands).
 
 ## Fleet
 

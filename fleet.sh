@@ -116,12 +116,12 @@ fi
 
 typeset -A CFG
 typeset -a NAMES PROMPTS TOOLS CMDS TOOLFLAGS BINS MODELS STYLES STANDDOWNS HELD SIDS PANES
-# US (0x1f), not tab: tab is IFS whitespace, so zsh collapses runs of it and one
-# empty field (a provider with no tools_flag) shifts every field after it.
 ROLES_RC=0
 ROLES_OUT="$(node "$DIR/roles.mjs" "$ROLES_FILE")" || ROLES_RC=$?
 # Killed by a signal (an INT before the traps below exist): there is no error above to point at.
 (( ROLES_RC <= 128 )) || exit $ROLES_RC
+(( ROLES_RC == 0 )) || { echo "roles.mjs produced no roles (see error above)" >&2; exit $ROLES_RC }
+# US (0x1f), not tab: zsh collapses runs of IFS whitespace, so an empty field would shift the rest.
 while IFS=$'\x1f' read -r kind key val tools cmd toolflag bin model style standdown; do
   case "$kind" in
     CFG)  CFG[$key]="$val" ;;
@@ -251,10 +251,11 @@ for i in {1..${#NAMES}}; do
   # label panes later: `-d` keeps pane 0 active, so every split splits pane 0 and
   # is inserted directly after it — creation order comes out reversed, and the
   # roles ended up on the wrong panes. A pane id never changes or renumbers.
+  # Two arguments, so tmux execs sh itself: one string goes to default-shell, and fish cannot parse the provider's case or if.
   if (( i == 1 )); then
     # Marked in the same tmux call, so no signal can leave an unmarked window; "=" takes only the exact name.
     building="$SESS:=$WIN-build-$$"
-    ids="$(tmux new-window -dP -F '#{window_id} #{pane_id}' -c "$REPO" -t "$SESS" -n "$WIN-build-$$" "$cmd" \; \
+    ids="$(tmux new-window -dP -F '#{window_id} #{pane_id}' -c "$REPO" -t "$SESS" -n "$WIN-build-$$" sh -c "$cmd" \; \
       set-option -w -t "$building" @afox_fleet 1 \; rename-window -t "$building" "$WIN")"
     NEW_WIN="${ids%% *}"
     PANES+=("${ids#* }")
@@ -262,7 +263,7 @@ for i in {1..${#NAMES}}; do
     # Split the pane just created, not the window: targeting the window splits
     # whichever pane is active (always pane 0 under -d), which inserted each new
     # pane ahead of the previous one and reversed the order roles.yml declares.
-    PANES+=("$(tmux split-window -dP -F '#{pane_id}' -c "$REPO" -t "${PANES[$((i - 1))]}" "$cmd")")
+    PANES+=("$(tmux split-window -dP -F '#{pane_id}' -c "$REPO" -t "${PANES[$((i - 1))]}" sh -c "$cmd")")
     # Halving the newest pane each time ran out of rows at 80x24 by the fifth role.
     tmux select-layout -t "$NEW_WIN" tiled
   fi

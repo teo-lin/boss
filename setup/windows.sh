@@ -85,6 +85,13 @@ else
   msys2_run 'pacman -Sy --noconfirm --needed tmux zsh' >/dev/null
   say "installed: $(msys2_run 'tmux -V' 2>/dev/null | tr -d '\r')"
 fi
+# fleet.sh is a zsh script and refuses to launch without zsh/system's flock.
+if msys2_run "zsh -fc 'zmodload zsh/system && zsystem supports flock'" >/dev/null 2>&1; then
+  say "zsh: zsh/system flock supported"
+else
+  warn "MSYS2's zsh has no zsh/system module with flock support    ->  in MSYS2: pacman -S zsh"
+  exit 1
+fi
 
 step "node"
 if command -v node >/dev/null 2>&1; then

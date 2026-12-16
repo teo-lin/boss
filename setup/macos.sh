@@ -79,6 +79,12 @@ for tool in claude codex devin gemini; do
   command -v "$tool" >/dev/null 2>&1 && say "$tool found" || say "$tool absent (only needed if a role uses it)"
 done
 
+# Before the rc file: a fleet command that cannot run is worse than none.
+if [ -n "$MISSING" ]; then
+  printf '\nInstall the missing tools above, then re-run this script.\n'
+  exit 1
+fi
+
 step "The fleet command"
 if RC="$(rc_for_shell)"; then
   install_fleet_function "$DIR/fleet.sh" "$RC"
@@ -93,11 +99,6 @@ if [ -e "$TMUX_CONF" ] && [ ! -L "$TMUX_CONF" ]; then
   warn "$TMUX_CONF exists and is not a symlink — left alone; fleet.sh will warn too"
 else
   say "fleet.sh re-points $TMUX_CONF at the repo's tmux.conf on every run"
-fi
-
-if [ -n "$MISSING" ]; then
-  printf '\nInstall the missing tools above, then re-run this script.\n'
-  exit 1
 fi
 
 printf '\nDone. Open a new shell (or: exec $SHELL), then from a repo:\n\n  fleet                            the fleet in roles.yml\n  FLEET_ROLES=roles.local.yml fleet    the local, zero-spend one\n\n'

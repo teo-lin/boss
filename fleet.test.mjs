@@ -4,7 +4,7 @@ import { test, beforeEach, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -278,19 +278,62 @@ test('an INT that only reaches roles.mjs exits 130 without blaming roles.mjs', {
   // A background job's zsh ignores INT, but node resets it to default, so only roles.mjs dies.
   const slow = join(dir, 'slownode')
   mkdirSync(slow, { recursive: true })
-  writeFileSync(join(slow, 'delay.cjs'), 'Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 3000)\n')
+  // Written from inside node, after node has reset INT to default: a marker written before exec would still leave a gap.
+  const started = join(dir, 'out', 'roles-started')
+  writeFileSync(join(slow, 'delay.cjs'), `require('fs').writeFileSync(${JSON.stringify(started)}, '')\nAtomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 3000)\n`)
   writeFileSync(join(slow, 'node'), `#!/bin/sh\ncase "$1" in *roles.mjs) exec '${process.execPath}' --require '${join(slow, 'delay.cjs')}' "$@" ;; esac\nexec '${process.execPath}' "$@"\n`)
   chmodSync(join(slow, 'node'), 0o755)
   const out = join(dir, 'out', 'int')
   const sh = spawn('sh', ['-c', '( "$0" t "$1"; echo "exit $?" ) > "$2" 2>&1 &', FLEET, dir, out],
     { env: { ...env, PATH: `${slow}:${env.PATH}` }, cwd: dir, detached: true, stdio: 'ignore' })
-  await sleep(700)
+  await until(() => existsSync(started), 'roles.mjs to start')
   process.kill(-sh.pid, 'SIGINT')
   await until(() => /exit \d+/.test(readFileSync(out, 'utf8')), 'fleet.sh to exit')
   const text = readFileSync(out, 'utf8')
   assert.match(text, /exit 130/)
   assert.doesNotMatch(text, /produced no roles/)
   assert.equal(owned().length, 0)
+})
+
+test('a roles.mjs that fails after printing roles builds nothing', { skip: !hasTmux }, () => {
+  const failing = join(dir, 'failnode')
+  mkdirSync(failing, { recursive: true })
+  writeFileSync(join(failing, 'node'), `#!/bin/sh\ncase "$1" in *roles.mjs) '${process.execPath}' "$@"; exit 3 ;; esac\nexec '${process.execPath}' "$@"\n`)
+  chmodSync(join(failing, 'node'), 0o755)
+  const r = spawnSync(FLEET, [sessionId(), dir], { env: { ...env, PATH: `${failing}:${env.PATH}` }, encoding: 'utf8', cwd: dir })
+  assert.equal(r.status, 3, r.stdout + r.stderr)
+  assert.match(r.stderr, /roles\.mjs produced no roles/)
+  assert.equal(owned().length, 0)
+})
+
+test('pane commands run under sh, not a default-shell that cannot parse POSIX (fish)', { skip: !hasTmux }, async () => {
+  const fishy = join(dir, 'fishy')
+  mkdirSync(fishy, { recursive: true })
+  writeFileSync(join(fishy, 'shell'), `#!/bin/sh\ncase "$2" in *'case '*|*'if ['*) echo "cannot parse: $2" > '${dir}/out/fishy'; exit 127 ;; esac\nexec /bin/sh "$@"\n`)
+  writeFileSync(join(dir, 'bin', 'goose'), `#!/bin/sh\nprintf '%s\\n' "$GOOSE_MODEL" > "${dir}/out/goose-$$.args"\nexec sleep 600\n`)
+  writeFileSync(join(fishy, 'providers.yml'), readFileSync(join(dirname(FLEET), 'providers.yml')))
+  writeFileSync(join(fishy, 'roles.yml'), `repo: .
+config_dir: /nonexistent
+provider: copilot.sol
+roles:
+  - name: SOL
+    prompt: |
+      sol
+  - name: QWEN
+    provider: goose.qwen
+    prompt: |
+      qwen
+`)
+  chmodSync(join(fishy, 'shell'), 0o755)
+  chmodSync(join(dir, 'bin', 'goose'), 0o755)
+  tmux('set-option', '-g', 'default-shell', join(fishy, 'shell'))
+  const r = spawnSync(FLEET, [sessionId(), dir], { env: { ...env, FLEET_ROLES: join(fishy, 'roles.yml'), FLEET_HOLD: 'off' }, encoding: 'utf8', cwd: dir })
+  assert.equal(r.status, 0, r.stderr)
+  const read = (prefix) => readdirSync(join(dir, 'out')).filter((f) => f.startsWith(prefix)).map((f) => readFileSync(join(dir, 'out', f), 'utf8'))
+  for (let t = 0; t < 30 && !(read('opencode-').length && read('goose-').length); t++) await sleep(100)
+  assert.deepEqual(read('fishy'), [])
+  assert.match(read('opencode-')[0], /^4\n-m\ngithub-copilot\/gpt-5\.6-sol\n--prompt\nROLE: SOL\./)
+  assert.equal(read('goose-')[0], 'qwen3:8b\n')
 })
 
 test('setup stops with a clear message when zsh, or its flock support, is missing, on macOS and Linux', { skip: !hasTmux }, () => {
@@ -310,16 +353,22 @@ test('setup stops with a clear message when zsh, or its flock support, is missin
   chmodSync(join(stubs, 'linux', 'uname'), 0o755)
   const realZsh = dirname(spawnSync('sh', ['-c', 'command -v zsh'], { encoding: 'utf8' }).stdout.trim())
   const setup = (path) => spawnSync('/bin/sh', [join(dirname(FLEET), 'setup.sh'), '--minimal'],
-    { env: { HOME: join(dir, 'home'), SHELL: '/bin/sh', PATH: path }, encoding: 'utf8' })
+    { env: { HOME: home, SHELL: '/bin/bash', PATH: path }, encoding: 'utf8' })
+  const home = join(dir, 'setuphome')
+  const rcFiles = () => readdirSync(home).filter((f) => f.startsWith('.bash'))
   for (const os of ['', `${join(stubs, 'linux')}:`]) {
+    rmSync(home, { recursive: true, force: true })
+    mkdirSync(home)
     const absent = setup(`${os}${farm}`)
     assert.equal(absent.status, 1, os + absent.stdout + absent.stderr)
     assert.match(absent.stderr, /zsh is missing/)
     const noFlock = setup(`${os}${stubs}:${farm}`)
     assert.equal(noFlock.status, 1, os + noFlock.stdout + noFlock.stderr)
     assert.match(noFlock.stderr, /no zsh\/system module with flock support/)
+    assert.deepEqual(rcFiles(), [], 'a failed setup wired fleet into the rc file')
     const ok = setup(`${os}${farm}:${realZsh}`)
     assert.equal(ok.status, 0, os + ok.stdout + ok.stderr)
     assert.match(ok.stdout, /zsh {3}\d/)
+    assert.match(readFileSync(join(home, rcFiles()[0]), 'utf8'), /fleet\(\)/)
   }
 })
