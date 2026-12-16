@@ -37,7 +37,8 @@ fleet '$43'           # explicit session id
 fleet '$43' /path/to/repo
 ```
 
-Idempotent: it replaces only the fleet window it built (window option `@afox_fleet`), and only
+Idempotent: it replaces only the fleet window it built (window option `@afox_fleet`, or a
+labelled window named exactly `fleet` from before that option existed), and only
 after the new one is complete; a failed launch leaves the old fleet running. A second launch in
 the same session while one is building is refused. Two constraints that produce confusing failures:
 
