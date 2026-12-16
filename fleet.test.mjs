@@ -336,6 +336,26 @@ roles:
   assert.equal(read('goose-')[0], 'qwen3:8b\n')
 })
 
+test("a brief with UTF-8, a control byte, a quote and a trailing ';' reaches the provider exactly, under dash and a C locale", { skip: !hasTmux || !existsSync('/bin/dash') }, async () => {
+  const q = join(dir, 'quoting')
+  mkdirSync(join(q, 'bin'), { recursive: true })
+  symlinkSync('/bin/dash', join(q, 'bin', 'sh'))
+  const text = "it's a — b\x01c;"
+  writeFileSync(join(q, 'providers.yml'), readFileSync(join(dir, 'providers.yml')))
+  writeFileSync(join(q, 'roles.yml'), `repo: .\nconfig_dir: /nonexistent\nprovider: sysbot\nroles:\n  - name: S\n    prompt: |\n      ${text}\n  - name: U\n    provider: userbot\n    prompt: |\n      ${text}\n`)
+  tmux('set-environment', '-g', 'PATH', `${join(q, 'bin')}:${env.PATH}`)
+  const got = (bot) => readdirSync(join(dir, 'out')).filter((f) => f.startsWith(`${bot}-`)).map((f) => readFileSync(join(dir, 'out', f), 'utf8').split('\n'))
+  for (const hold of ['user', 'off']) {
+    for (const f of readdirSync(join(dir, 'out'))) rmSync(join(dir, 'out', f))
+    const r = spawnSync(FLEET, [sessionId(), dir], { env: { ...env, LC_ALL: 'C', FLEET_HOLD: hold, FLEET_ROLES: join(q, 'roles.yml') }, encoding: 'utf8', cwd: dir })
+    assert.equal(r.status, 0, r.stderr)
+    if (hold === 'user') tmux('send-keys', '-t', tmux('list-panes', '-t', owned()[0].id, '-F', '#{@role} #{pane_id}').stdout.match(/^U (\S+)/m)[1], 'Enter')
+    for (let t = 0; t < 30 && !(got('sysbot').length && got('userbot').length); t++) await sleep(100)
+    assert.deepEqual(got('sysbot')[0]?.slice(0, 3), ['2', 'S', `ROLE: S. ${text}`], hold)
+    assert.deepEqual(got('userbot')[0]?.slice(0, 2), ['1', `ROLE: U. ${text} ${STAND_DOWN}`], hold)
+  }
+})
+
 test('setup stops with a clear message when zsh, or its flock support, is missing, on macOS and Linux', { skip: !hasTmux }, () => {
   const farm = join(dir, 'farm')
   const stubs = join(dir, 'setupstubs')
