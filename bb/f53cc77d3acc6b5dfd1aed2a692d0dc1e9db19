@@ -1,0 +1,31 @@
+qualify/kandev-bookshelf.mjs
+  s_f58c0d0d350d46::t_f2aa22e4e5ffc3 273,288,290-303
+  s_f58c0d0d350d46::t_986bb19b724f2e 206
+  s_f58c0d0d350d46::t_73fe637eb69306 5
+  s_f58c0d0d350d46::t_78c9398cea3b79 167
+  s_f58c0d0d350d46::t_965e4b6f352145 124
+  s_f58c0d0d350d46::t_fc787a153f1428 268
+  s_f58c0d0d350d46::t_dc4266c19c73ad 326
+  s_f58c0d0d350d46::t_bad00f948b1468 122-123,125
+  s_f58c0d0d350d46::t_a1feaba9f2ba3c 350-374
+PLAN.md
+  s_f58c0d0d350d46::t_d6295a0d31233c 1079-1081
+qualify/kandev-lib.mjs
+  s_f58c0d0d350d46::t_04e8227a655b7b 49
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "bbf53cc77d3acc6b5dfd1aed2a692d0dc1e9db19",
+  "prompts": {},
+  "sessions": {
+    "s_f58c0d0d350d46": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "b586cf46-75de-4fd7-a017-c2ba9e0fa67e",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "teolin <85103697+teo-lin@users.noreply.github.com>"
+    }
+  }
+}
