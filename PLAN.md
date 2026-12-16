@@ -1308,7 +1308,7 @@ A role contract can also be applied inside an existing worker without allocating
 | **Held panes:** `hold.sh` passes the first line through to the provider. | A held pane's first assignment reaches the provider, checked with a nonce. |
 | **Global side effects:** run on a dedicated tmux server with its own config. Stop re-pointing `~/.tmux.conf`, and stop setting `destroy-unattached` on the caller's session. | A dry run and a real run both leave `~/.tmux.conf` and the caller's session options unchanged. |
 | **Documentation:** <br>• separate the five documents merged into the README; <br>• fix the stale comparison rows, the model tables, the fleet skill's "unverified" note, the `.agents/` claim, the claim that Copilot is "not a standalone CLI", and the status of `afox-m1z`; <br>• state plainly that `--cost` overstates spend and that the budget stop doesn't stop a running agent. | Every claim in the README matches the code, or a dated observation. |
-| **Backlog:** reconcile the Mac's Beads database (`afox-2cq`). The gate work needs these tickets whichever runtime wins. | `issues.jsonl` contains `afox-99q`, `afox-2fc`, the `afox-3u9.x` tickets, `afox-702` and `afox-5lf`. |
+| **Backlog:** reconcile the Mac's Beads database (`afox-2cq`). The gate work needs these tickets whichever runtime wins. | `issues.jsonl` contains `afox-99q`, `afox-2fc`, the `afox-3u9.x` tickets and `afox-702`. Done 2026-12-16; `afox-5lf` was dropped as obsolete (M1–M4 replace it). |
 
 **Deferred unless `fleet` stays beyond the pilot:**
 
