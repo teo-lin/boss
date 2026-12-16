@@ -37,8 +37,12 @@ fleet '$43'           # explicit session id
 fleet '$43' /path/to/repo
 ```
 
-Idempotent: it kills the existing `fleet` window in that session first. Two constraints that
-produce confusing failures:
+Idempotent: it replaces only the fleet window it built (window option `@afox_fleet`, or a
+window named exactly `fleet` with any labelled pane, from before that option existed), and only
+after the new one is complete; a failed or interrupted launch leaves the old fleet running. A second
+launch in the same session while one is building is refused. An interrupt in the short moment after
+the new fleet is complete but before the old one is removed leaves both running; the next launch
+removes both. Two constraints that produce confusing failures:
 
 - **Session ids (`$43`), never names.** VSCode names sessions numerically, so `-t 36` is parsed as
   window index 36 about half the time.

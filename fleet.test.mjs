@@ -1,0 +1,228 @@
+// fleet.sh on a private tmux server, home and state dir, with dummy providers that spend nothing: node --test fleet.test.mjs
+
+import { test, beforeEach, after } from 'node:test'
+import assert from 'node:assert/strict'
+import { spawn, spawnSync } from 'node:child_process'
+import { once } from 'node:events'
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const FLEET = join(dirname(fileURLToPath(import.meta.url)), 'fleet.sh')
+const hasTmux = spawnSync('tmux', ['-V']).status === 0
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+
+const dir = mkdtempSync(join(tmpdir(), 'fleet-'))
+for (const d of ['bin', 'home', 'sock', 'tmp', 'out']) mkdirSync(join(dir, d))
+
+writeFileSync(join(dir, 'providers.yml'), `sysbot:
+  bin: sysbot
+  models: [m]
+  prompt_style: system
+  cmd: sysbot {role} {prompt}
+
+userbot:
+  bin: userbot
+  models: [m]
+  prompt_style: user
+  cmd: userbot {prompt}
+`)
+const roles = ['ONE', 'TWO', 'THREE', 'FOUR', 'FIVE']
+writeFileSync(join(dir, 'roles.yml'), `repo: .
+config_dir: /nonexistent
+provider: sysbot
+roles:
+${roles.map((r, i) => `  - name: ${r}\n${i >= 3 ? '    provider: userbot\n' : ''}    prompt: |\n      ${r.toLowerCase()}\n`).join('')}`)
+// Records its arguments, then idles until the server is killed.
+for (const bot of ['sysbot', 'userbot']) {
+  writeFileSync(join(dir, 'bin', bot), `#!/bin/sh\nprintf '%s\\n' "$#" "$@" > "${dir}/out/${bot}-$$.args"\nexec sleep 600\n`)
+  chmodSync(join(dir, 'bin', bot), 0o755)
+}
+
+const env = { ...process.env, HOME: join(dir, 'home'), TMUX_TMPDIR: join(dir, 'sock'), TMPDIR: join(dir, 'tmp'),
+  PATH: `${join(dir, 'bin')}:${process.env.PATH}`, FLEET_ROLES: join(dir, 'roles.yml') }
+delete env.TMUX
+delete env.XDG_RUNTIME_DIR
+
+const tmux = (...args) => spawnSync('tmux', args, { env, encoding: 'utf8' })
+const fleet = (...args) => spawnSync(FLEET, args, { env, encoding: 'utf8', cwd: dir })
+const windows = () => tmux('list-windows', '-t', 't', '-F', '#{window_id} #{window_name} #{@afox_fleet}')
+  .stdout.trim().split('\n').map((l) => { const [id, name, owned] = l.split(' '); return { id, name, owned } })
+const owned = () => windows().filter((w) => w.owned === '1')
+const roleOrder = (win) => tmux('list-panes', '-t', win, '-F', '#{@role}').stdout.trim().split('\n')
+const stateDir = join(dir, 'tmp', `afox-${process.getuid()}`)
+const STAND_DOWN = 'This message is your standing role, not a task. Do not start work: reply with one line naming your role, then wait for instructions.'
+
+// A tmux that pauses before each split, so a signal can land while the window is half-built.
+const realTmux = spawnSync('sh', ['-c', 'command -v tmux'], { encoding: 'utf8' }).stdout.trim()
+mkdirSync(join(dir, 'slowbin'))
+writeFileSync(join(dir, 'slowbin', 'tmux'), `#!/bin/sh\n[ "$1" = split-window ] && sleep 0.5\nexec '${realTmux}' "$@"\n`)
+chmodSync(join(dir, 'slowbin', 'tmux'), 0o755)
+const slowEnv = { ...env, PATH: `${join(dir, 'slowbin')}:${env.PATH}` }
+
+let client = null
+function stopAll() {
+  try {
+    for (const f of readdirSync(stateDir).filter((f) => f.endsWith('.pid'))) {
+      try { process.kill(Number(readFileSync(join(stateDir, f), 'utf8')), 'SIGTERM') } catch {}
+    }
+  } catch {}
+  client?.kill()
+  tmux('kill-server')
+}
+after(() => { stopAll(); rmSync(dir, { recursive: true, force: true }) })
+
+// The control-mode client keeps the session alive: fleet.sh sets destroy-unattached.
+beforeEach(async () => {
+  if (!hasTmux) return
+  stopAll()
+  for (const f of readdirSync(join(dir, 'out'))) rmSync(join(dir, 'out', f))
+  assert.equal(tmux('-f', '/dev/null', 'new-session', '-d', '-s', 't', '-x', '80', '-y', '24', '-n', 'fleet-notes', 'sleep 600').status, 0)
+  tmux('set-option', '-g', 'window-size', 'manual')
+  tmux('set-option', '-t', 't', 'default-size', '80x24')
+  client = spawn('tmux', ['-C', 'attach', '-t', 't'], { env, stdio: ['pipe', 'ignore', 'ignore'] })
+  await sleep(300)
+})
+
+const sessionId = () => tmux('display-message', '-p', '-t', 't', '#{session_id}').stdout.trim()
+const until = async (cond, what) => {
+  for (let t = 0; t < 60; t++) { if (cond()) return; await sleep(100) }
+  assert.fail(`timed out waiting for ${what}`)
+}
+
+test('a launch of five roles at 80x24 builds a labelled fleet and keeps fleet-notes', { skip: !hasTmux }, () => {
+  const notes = windows().find((w) => w.name === 'fleet-notes').id
+  const r = fleet(sessionId(), dir)
+  assert.equal(r.status, 0, r.stderr)
+  assert.ok(windows().some((w) => w.id === notes), 'fleet-notes was killed')
+  const [win] = owned()
+  assert.equal(owned().length, 1)
+  assert.equal(win.name, 'fleet')
+  assert.deepEqual(roleOrder(win.id), roles)
+})
+
+test('an unknown session is refused and nothing is built', { skip: !hasTmux }, () => {
+  const before = JSON.stringify(windows())
+  const r = fleet('nosuch', dir)
+  assert.equal(r.status, 1)
+  assert.match(r.stderr, /no tmux session 'nosuch'/)
+  assert.equal(JSON.stringify(windows()), before)
+  assert.ok(!readdirSync(stateDir).some((f) => f.startsWith('fleet-.')), 'state keyed by an empty session')
+})
+
+test('a launch, --cost and --release by session name all find the same fleet', { skip: !hasTmux }, () => {
+  assert.equal(fleet('t', dir).status, 0)
+  const cost = fleet('--cost', 't')
+  assert.equal(cost.status, 0, cost.stderr)
+  assert.match(cost.stdout, /FIVE/)
+  assert.match(fleet('--release', 't').stdout, /released %\d+\nreleased %\d+/)
+  assert.match(fleet('--cost', 'nosuch').stderr, /no tmux session 'nosuch'/)
+})
+
+test('a failed launch keeps fleet-notes and the previous fleet, and leaves no partial window', { skip: !hasTmux }, () => {
+  const notes = windows().find((w) => w.name === 'fleet-notes').id
+  assert.equal(fleet(sessionId(), dir).status, 0)
+  const [previous] = owned()
+  tmux('set-option', '-t', 't', 'default-size', '4x2')
+  const r = fleet(sessionId(), dir)
+  assert.notEqual(r.status, 0, 'a 4x2 window cannot hold five panes')
+  assert.ok(windows().some((w) => w.id === notes), 'fleet-notes was killed')
+  assert.deepEqual(owned().map((w) => w.id), [previous.id])
+  assert.equal(windows().length, 2, JSON.stringify(windows()))
+  assert.deepEqual(roleOrder(previous.id), roles)
+})
+
+test('an interrupted launch (INT, TERM) removes its half-built window and keeps the previous fleet', { skip: !hasTmux }, async () => {
+  assert.equal(fleet(sessionId(), dir).status, 0)
+  const [previous] = owned()
+  for (const [signal, code] of [['SIGINT', 130], ['SIGTERM', 143]]) {
+    const p = spawn(FLEET, [sessionId(), dir], { env: slowEnv, cwd: dir, stdio: 'ignore' })
+    const exited = once(p, 'exit')
+    await until(() => owned().length === 2, 'the new window')
+    p.kill(signal)
+    const [status] = await exited
+    assert.equal(status, code, signal)
+    assert.deepEqual(owned().map((w) => w.id), [previous.id], signal)
+    assert.equal(windows().length, 2, `${signal}: ${JSON.stringify(windows())}`)
+  }
+})
+
+test('a relaunch replaces only the window afox owns', { skip: !hasTmux }, () => {
+  assert.equal(fleet(sessionId(), dir).status, 0)
+  const [first] = owned()
+  tmux('new-window', '-d', '-t', 't', '-n', 'fleet', 'sleep 600')
+  assert.equal(fleet(sessionId(), dir).status, 0)
+  assert.equal(owned().length, 1)
+  assert.notEqual(owned()[0].id, first.id)
+  assert.equal(windows().filter((w) => w.name === 'fleet' && w.owned !== '1').length, 1, "the user's own 'fleet' window was killed")
+})
+
+test('a fleet built before the ownership marker is released and replaced, whichever pane is active', { skip: !hasTmux }, () => {
+  const [win, pane] = tmux('new-window', '-dP', '-F', '#{window_id} #{pane_id}', '-t', 't', '-n', 'fleet', 'sleep 600').stdout.trim().split(' ')
+  tmux('set-option', '-p', '-t', pane, '@role', 'OLD')
+  tmux('set-option', '-p', '-t', pane, '@held', '1')
+  const shell = tmux('split-window', '-dP', '-F', '#{pane_id}', '-t', pane, 'sleep 600').stdout.trim()
+  tmux('select-pane', '-t', shell)
+  assert.match(fleet('--release', sessionId()).stdout, new RegExp(`released ${pane}\\b`))
+  assert.equal(fleet(sessionId(), dir).status, 0)
+  assert.ok(!windows().some((w) => w.id === win), 'the pre-marker fleet survived')
+  assert.equal(owned().length, 1)
+})
+
+test('a relaunch from inside the old fleet keeps the new fleet', { skip: !hasTmux }, async () => {
+  assert.equal(fleet(sessionId(), dir).status, 0)
+  const [old] = owned()
+  const pane = tmux('list-panes', '-t', old.id, '-F', '#{pane_id}').stdout.trim().split('\n')[0]
+  tmux('respawn-pane', '-k', '-t', pane, `'${FLEET}' '${sessionId()}' '${dir}'`)
+  await until(() => !windows().some((w) => w.id === old.id), 'the old fleet to go')
+  await sleep(500)
+  assert.equal(owned().length, 1, JSON.stringify(windows()))
+  assert.notEqual(owned()[0].id, old.id)
+  assert.deepEqual(roleOrder(owned()[0].id), roles)
+})
+
+test('a launch while the session lock is held is refused and changes nothing, by session name or id', { skip: !hasTmux }, async () => {
+  assert.equal(fleet(sessionId(), dir).status, 0)
+  const before = JSON.stringify(windows())
+  const lock = join(stateDir, `fleet-${sessionId().replace(/[^A-Za-z0-9]/g, '_')}.lock`)
+  const holder = spawn('zsh', ['-c', 'zmodload zsh/system zsh/zselect; zsystem flock -f fd "$1" || exit 1; print locked; zselect -t 3000', 'zsh', lock],
+    { stdio: ['ignore', 'pipe', 'inherit'] })
+  await once(holder.stdout, 'data')
+  const byName = fleet('t', dir)
+  const byId = fleet(sessionId(), dir)
+  holder.kill()
+  for (const r of [byName, byId]) {
+    assert.notEqual(r.status, 0)
+    assert.match(r.stderr, /another fleet launch is still building/)
+  }
+  assert.equal(JSON.stringify(windows()), before)
+})
+
+test("a held pane's first assignment reaches the provider without the stand-down; a blank line keeps it", { skip: !hasTmux }, async () => {
+  assert.equal(fleet(sessionId(), dir).status, 0)
+  const pane = Object.fromEntries(tmux('list-panes', '-t', owned()[0].id, '-F', '#{@role} #{pane_id}')
+    .stdout.trim().split('\n').map((l) => l.split(' ')))
+  const nonce = `NONCE-${process.pid}-${Date.now()}`
+  const assignment = `implement ${nonce} $(touch ${dir}/out/injected)`
+  tmux('send-keys', '-t', pane.FOUR, '-l', assignment)
+  tmux('send-keys', '-t', pane.FOUR, 'Enter')
+  tmux('send-keys', '-t', pane.FIVE, '-l', '   ')
+  tmux('send-keys', '-t', pane.FIVE, 'Enter')
+  let got = []
+  for (let t = 0; t < 30 && got.length < 2; t++) {
+    await sleep(100)
+    got = readdirSync(join(dir, 'out')).filter((f) => f.startsWith('userbot-'))
+      .map((f) => readFileSync(join(dir, 'out', f), 'utf8').split('\n'))
+  }
+  const four = got.find((a) => a[1].startsWith('ROLE: FOUR.'))
+  const five = got.find((a) => a[1].startsWith('ROLE: FIVE.'))
+  assert.ok(four && five, JSON.stringify(got))
+  assert.equal(four[0], '1', 'brief and assignment must arrive as one argument')
+  assert.ok(!four[1].includes('Do not start work'), four[1])
+  assert.deepEqual(four.slice(2, 4), ['', assignment])
+  assert.equal(five[0], '1')
+  assert.ok(five[1].endsWith(` ${STAND_DOWN}`), five[1])
+  assert.equal(five[2], '')
+  assert.ok(!readdirSync(join(dir, 'out')).includes('injected'), 'the assignment ran as a command')
+})

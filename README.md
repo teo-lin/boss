@@ -33,6 +33,11 @@ composes the command and does not start the provider until the pane is addressed
 Observed 2026-09-14 across three consecutive spawns, plus one probe spawn covering
 gemini, copilot and goose: no provider process, no file write, no spend. Press Enter
 in the pane, or `./fleet.sh --release`, to start it.
+A blank line starts it with the stand-down line; any text is sent after the brief as its first
+assignment, without the stand-down. Limits:
+- Only the first line of a multi-line paste becomes the assignment; later lines are typed into the provider after it starts.
+- On macOS a line over about 1 KB fills the terminal's line buffer and the pane stays held: press C-u, then Enter.
+- With `FLEET_HOLD=all`, a held system-style pane (claude, goose) gets the assignment inside its system prompt and starts idle.
 
 Devin's `--agent-config` looks like the right channel and is deliberately unused:
 the file parses (unknown fields rejected, `system_instructions` must be an array)
@@ -493,8 +498,8 @@ Option (b) of the two below: `fleet.sh` runs every `user`-style pane under
 `hold.sh`, which composes the provider command and does not execute it. The
 provider process does not exist until the pane is addressed — Enter in the pane,
 or `./fleet.sh --release` — so there is no first turn to stand down from, and no
-spend before it. The appended stand-down line stays as a second layer for after
-release. Option (a), a provider-side flag that blocks first-turn execution, was
+spend before it. After a blank-line release the stand-down line still follows the
+brief, as a second layer; a release with an assignment drops it. Option (a), a provider-side flag that blocks first-turn execution, was
 not pursued: it would have to be found and proven separately for codex, devin,
 gemini, copilot and goose, and devin's `--agent-config` is the standing example
 of a flag that validates and then does nothing.
