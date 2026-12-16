@@ -151,7 +151,7 @@ const HANDLERS = {
       enter(s, 'blocked')
       return { ok: true, blocked: true }
     }
-    const a ={ ...old, id: e.newAssignmentId, requestId: `${old.requestId}#${old.generation + 1}`, nonce: e.nonce, generation: old.generation + 1, status: 'open', supersedes: old.id }
+    const a = { ...old, id: e.newAssignmentId, requestId: `${old.requestId}#${old.generation + 1}`, nonce: e.nonce, generation: old.generation + 1, status: 'open', supersedes: old.id }
     s.assignments[a.id] = a
     return { ok: true, assignment: a }
   },

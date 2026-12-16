@@ -1,8 +1,9 @@
 // afox's gate service: the gate's append-only log, ACP dispatch, and the close and merge checks (PLAN.md M2).
 
 import { spawnSync } from 'node:child_process'
-import { createHash, randomBytes } from 'node:crypto'
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, unlinkSync } from 'node:fs'
+import { createHmac, randomBytes } from 'node:crypto'
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, unlinkSync, writeFileSync, writeSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { askOnce } from './acp.mjs'
@@ -17,7 +18,7 @@ function run(cmd, args, cwd) {
 
 function git(repo, args) {
   const r = run('git', args, repo)
-  if (!r.ok) throw new Error(`git ${args.join(' ')}: ${r.err}`)
+  if (!r.ok) throw new Error(`git ${args.join(' ')}: ${r.err || 'failed'}`)
   return r.out
 }
 
@@ -27,120 +28,189 @@ function bd(repo, bdArgs, args) {
   return r.out
 }
 
+const bdJson = (repo, bdArgs, args) => JSON.parse(bd(repo, bdArgs, ['--json', ...args]))
+
 export const revisionOf = (repo, ref) => git(repo, ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`])
+const tipOf = (repo, branch) => revisionOf(repo, `refs/heads/${branch}`) // never a tag, a SHA or another ref of the same name
+
+// --- Beads ----------------------------------------------------------------------
+const gateTitle = (ticket) => `afox gate: ${ticket}`
+
+function beadsView(repo, bdArgs, ticket, gateId) {
+  const t = bdJson(repo, bdArgs, ['show', ticket])[0]
+  const deps = t.dependencies || []
+  const gate = deps.find((d) => d.id === gateId)
+  const afoxGates = deps.filter((d) => d.issue_type === 'gate' && d.title === gateTitle(ticket))
+  return { ticket: t.status, gate: gate ? gate.status : 'missing', afoxGates }
+}
 
 // --- the log --------------------------------------------------------------------
 export function logPath(repo, ticket) {
-  if (!/^[A-Za-z0-9._-]+$/.test(ticket || '')) throw new Error(`unexpected ticket id ${ticket}`)
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(ticket || '')) throw new Error(`unexpected ticket id ${ticket}`)
   return join(resolve(repo, git(repo, ['rev-parse', '--git-common-dir'])), 'afox-gate', `${ticket}.jsonl`)
 }
 
-const sha256 = (s) => createHash('sha256').update(s).digest('hex')
+const keys = new Map()
+function key() {
+  const file = process.env.AFOX_GATE_KEY_FILE || join(homedir(), '.config', 'afox', 'gate-key')
+  if (!keys.has(file)) {
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
+    try { writeFileSync(file, randomBytes(32).toString('hex'), { mode: 0o600, flag: 'wx' }) } catch (e) { if (e.code !== 'EEXIST') throw e }
+    keys.set(file, readFileSync(file, 'utf8').trim())
+  }
+  return keys.get(file)
+}
+const mac = (text) => createHmac('sha256', key()).update(text).digest('hex')
 
-// Returns the records and the raw last line; refuses a log whose chain is broken.
+// Each line is { seq, prev, at, ...record, hash }: hash is the keyed MAC of the line without it, prev the line before's.
 export function readLog(file) {
-  if (!existsSync(file)) throw new Error(`no gate log at ${file}; run start first`)
+  if (!existsSync(file)) return []
   const lines = readFileSync(file, 'utf8').split('\n').filter((l) => l !== '')
   let prev = null
-  const records = lines.map((line, i) => {
+  return lines.map((line, i) => {
     let r
     try { r = JSON.parse(line) } catch { r = null }
-    if (r?.seq !== i || r.prev !== prev) throw new Error(`the gate log ${file} is broken at line ${i + 1}`)
-    prev = sha256(line)
+    const { hash, ...rest } = r ?? {}
+    if (r?.seq !== i || r.prev !== prev || hash !== mac(JSON.stringify(rest))) throw new Error(`the gate log ${file} is broken at line ${i + 1}`)
+    prev = hash
     return r
   })
-  return { records, last: lines.at(-1) ?? null }
 }
 
-// The state of the current attempt: the last start record, then its events replayed.
-export function stateOf(records) {
-  const at = records.findLastIndex((r) => r.kind === 'start')
-  if (at < 0) throw new Error('the gate log has no start record')
-  const { ticket, attempt, criteria, policy } = records[at]
-  const events = records.slice(at + 1).filter((r) => r.kind === 'event').map((r) => r.event)
-  return replay(createTicket({ ticket, attempt, criteria, policy }), events)
+// The log's head is also kept in Beads, so a cut or rewritten tail cannot pass as the whole log.
+const anchorKey = (ticket) => `afox-gate.${ticket}`
+
+function readAnchor(repo, bdArgs, ticket) {
+  const r = run('bd', [...bdArgs, 'kv', 'get', anchorKey(ticket)], repo)
+  if (r.ok) return r.out
+  if (/not set/.test(r.err)) return null
+  throw new Error(`bd kv get ${anchorKey(ticket)}: ${r.err || r.out}`)
 }
+
+// Returns how many lines follow the anchored head (a crash between a write and its anchor leaves one).
+function checkAnchor(records, anchor, file) {
+  if (!records.length) {
+    if (anchor) throw new Error(`the gate log ${file} is missing, but Beads holds its head (${anchor})`)
+    return 0
+  }
+  if (!anchor) throw new Error(`the gate log ${file} has no head anchored in Beads`)
+  const [seq, hash] = anchor.split(' ')
+  if (records[Number(seq)]?.hash !== hash) throw new Error(`the gate log ${file} does not match the head anchored in Beads (line ${Number(seq) + 1}): it was cut or rewritten`)
+  const after = records.length - 1 - Number(seq)
+  if (after > 1) throw new Error(`the gate log ${file} has ${after} lines after the head anchored in Beads; only one can come from a crash`)
+  return after
+}
+
+const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
 
 function lock(file) {
   const path = `${file}.lock`
-  for (let i = 0; i < 100; i++) {
+  for (let i = 0; i < 600; i++) {
     try {
-      closeSync(openSync(path, 'wx'))
+      const fd = openSync(path, 'wx')
+      writeSync(fd, String(process.pid))
+      closeSync(fd)
       return () => unlinkSync(path)
     } catch (e) {
       if (e.code !== 'EEXIST') throw e
     }
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50)
+    sleep(50)
   }
-  throw new Error(`the gate log is locked; if no afox process is running, remove ${path}`)
+  let pid = NaN
+  try { pid = Number(readFileSync(path, 'utf8')) } catch {}
+  let alive = false
+  try { process.kill(pid, 0); alive = true } catch (e) { alive = e.code === 'EPERM' }
+  throw new Error(alive ? `the gate log is locked by running process ${pid}; try again later` : `the gate log is locked by process ${pid || 'unknown'}, which is gone; remove ${path}`)
 }
 
-// Under the lock, fn sees the records and returns { record?, result }; the record is appended.
-function update(file, fn) {
+// Under the lock, fn gets the checked records and append(record), which writes, syncs and anchors each line.
+function withLog({ repo, ticket, bdArgs = [] }, fn) {
+  const file = logPath(repo, ticket)
   mkdirSync(dirname(file), { recursive: true })
   const unlock = lock(file)
   try {
-    const { records, last } = existsSync(file) ? readLog(file) : { records: [], last: null }
-    const { record, result } = fn(records)
-    if (record) {
-      const line = JSON.stringify({ seq: records.length, prev: last === null ? null : sha256(last), at: new Date().toISOString(), ...record })
-      appendFileSync(file, line + '\n')
+    const records = readLog(file)
+    checkAnchor(records, readAnchor(repo, bdArgs, ticket), file)
+    const append = (record) => {
+      const line = { seq: records.length, prev: records.at(-1)?.hash ?? null, at: new Date().toISOString(), ...record }
+      const full = { ...line, hash: mac(JSON.stringify(line)) }
+      const fd = openSync(file, 'a')
+      try { writeSync(fd, JSON.stringify(full) + '\n'); fsyncSync(fd) } finally { closeSync(fd) }
+      records.push(full)
+      bd(repo, bdArgs, ['kv', 'set', anchorKey(ticket), `${full.seq} ${full.hash}`])
     }
-    return result
+    return fn({ records, append, file })
   } finally {
     unlock()
   }
 }
 
-const startOf = (records) => records.findLast((r) => r.kind === 'start')
-const closedInBeads = (records) => records.some((r) => r.kind === 'action' && r.action === 'close' && r.ok)
+// The state of the current attempt: the last start record, then its events replayed.
+export function stateOf(records) {
+  const at = records.findLastIndex((r) => r.kind === 'start')
+  if (at < 0) throw new Error('the gate log has no start record; run start first')
+  const { ticket, attempt, criteria, policy } = records[at]
+  const events = records.slice(at + 1).filter((r) => r.kind === 'event').map((r) => r.event)
+  return replay(createTicket({ ticket, attempt, criteria, policy }), events)
+}
 
-export function load(repo, ticket) {
-  const { records } = readLog(logPath(repo, ticket))
-  return { records, state: stateOf(records) }
+const startOf = (records) => records.findLast((r) => r.kind === 'start')
+const closedInBeads = (records) => records.some((r) => r.kind === 'action' && r.action === 'close' && r.ok === true)
+const lastClose = (records) => records.findLast((r) => r.kind === 'action' && r.action === 'close') // an intent last means a close was interrupted
+const lostBefore = (records, id) => records.some((r) => r.kind === 'action' && r.action === 'dispatch' && r.lost && r.assignment === id)
+
+export function load({ repo, ticket, bdArgs = [] }) {
+  const file = logPath(repo, ticket)
+  const records = readLog(file)
+  const unanchored = checkAnchor(records, readAnchor(repo, bdArgs, ticket), file)
+  return { records, state: stateOf(records), unanchored }
 }
 
 // Apply one gate event and log it, rejected or not, so replay rebuilds the rejections too.
-export function record(repo, ticket, event) {
-  return update(logPath(repo, ticket), (records) => {
+export function record(ctx, event) {
+  return withLog(ctx, ({ records, append }) => {
     const r = apply(stateOf(records), event)
-    return { record: { kind: 'event', event, ok: r.ok, ...(r.reason ? { reason: r.reason } : {}) }, result: r }
+    append({ kind: 'event', event, ok: r.ok, ...(r.reason ? { reason: r.reason } : {}) })
+    return r
   })
 }
-
-const note = (repo, ticket, action) => update(logPath(repo, ticket), () => ({ record: { kind: 'action', ...action } }))
 
 // --- commands -------------------------------------------------------------------
-export function start({ repo, ticket, criteria, bdArgs = [] }) {
-  const file = logPath(repo, ticket)
-  if (existsSync(file)) throw new Error(`the gate for ${ticket} has already started`)
-  createTicket({ ticket, criteria }) // validates before anything is created
-  const gate = JSON.parse(bd(repo, bdArgs, ['--json', 'gate', 'create', '--blocks', ticket, '--title', `afox gate: ${ticket}`, '--reason', 'closes only through the afox gate']))
-  return update(file, (records) => {
+export function start({ repo, ticket, branch, criteria, bdArgs = [], policy = POLICY }) {
+  if (!branch) throw new Error('start needs the ticket branch')
+  tipOf(repo, branch)
+  createTicket({ ticket, criteria, policy }) // validates before anything is created
+  return withLog({ repo, ticket, bdArgs }, ({ records, append, file }) => {
     if (records.length) throw new Error(`the gate for ${ticket} has already started`)
-    return { record: { kind: 'start', ticket, attempt: 1, criteria, policy: POLICY, beadsGate: gate.id }, result: { file, beadsGate: gate.id } }
+    const open = beadsView(repo, bdArgs, ticket, null).afoxGates.filter((g) => g.status !== 'closed')
+    if (open.length) throw new Error(`${ticket} already has an open afox gate (${open.map((g) => g.id).join(', ')}) but no log here; check why before resolving it by hand`)
+    const gate = bdJson(repo, bdArgs, ['gate', 'create', '--blocks', ticket, '--title', gateTitle(ticket), '--reason', 'closes only through the afox gate'])
+    append({ kind: 'start', ticket, branch, attempt: 1, criteria, policy, beadsGate: gate.id })
+    return { file, beadsGate: gate.id }
   })
 }
 
-// After a decision that cannot close (the branch moved on), the next attempt qualifies the tip.
-export function reopen({ repo, ticket }) {
-  return update(logPath(repo, ticket), (records) => {
+// After a done decision that the branch has moved past, the next attempt qualifies the new tip.
+export function reopen(ctx) {
+  return withLog(ctx, ({ records, append }) => {
     const s = stateOf(records)
-    if (!canClose(s)) throw new Error(`attempt ${s.attempt} has not reached a decision (phase ${s.phase})`)
-    if (closedInBeads(records)) throw new Error(`${ticket} was already closed through the gate`)
-    const { beadsGate } = startOf(records)
+    const st = startOf(records)
+    if (s.decision?.outcome !== 'done') throw new Error(`reopen follows a done decision; attempt ${s.attempt} is ${s.decision ? s.decision.outcome : `in phase ${s.phase}`}`)
+    if (closedInBeads(records)) throw new Error(`${s.ticket} was already closed through the gate`)
+    if (tipOf(ctx.repo, st.branch) === s.decision.revision) throw new Error(`the decision already covers the tip of ${st.branch}; close and merge instead`)
     const attempt = s.attempt + 1
-    return { record: { kind: 'start', ticket, attempt, criteria: s.criteria, policy: s.policy, beadsGate }, result: { attempt } }
+    append({ kind: 'start', ticket: s.ticket, branch: st.branch, attempt, criteria: s.criteria, policy: s.policy, beadsGate: st.beadsGate })
+    return { attempt }
   })
 }
 
 const token = (prefix) => `${prefix}-${randomBytes(4).toString('hex').toUpperCase()}`
 
 const BODY = {
-  develop: '{"revision": "<the commit you hand off>", "kind": "handoff", "howToRun": "...", "changes": "...", "criteria": ["<criteria addressed>"]}',
+  develop: '{"revision": "<the commit SHA you hand off>", "kind": "handoff", "howToRun": "...", "changes": "...", "criteria": ["<criteria addressed>"]}',
   test: '{"kind": "verdict", "results": [{"criterion": "...", "environment": "...", "command": "...", "verdict": "pass | fail | blocked", "untested": [], "reason": "<if blocked>"}]}',
   review: '{"kind": "findings", "findings": [{"id": "...", "severity": "Critical | Important | Minor | Nitpick", "location": "...", "consequence": "...", "closure": "..."}]}',
-  dispose: '{"revision": "<the new commit if anything was fixed, else the reviewed one>", "kind": "disposition", "items": [{"findingId": "...", "action": "fixed | follow-up | rejected", "ticket": "<if follow-up>", "reason": "<if rejected>"}]}',
+  dispose: '{"revision": "<the new commit SHA if anything was fixed, else the reviewed one>", "kind": "disposition", "items": [{"findingId": "...", "action": "fixed | follow-up | rejected", "ticket": "<if follow-up>", "reason": "<if rejected>"}]}',
   settle: '{"kind": "decision", "outcome": "accept | abandon", "reason": "..."}',
 }
 BODY.retest = BODY.test
@@ -178,26 +248,45 @@ export function parseReply(text, s) {
   }
 }
 
-// Assign the next stage to one worker (or reassign a lost one), deliver it, and record the reply.
-export async function dispatch({ repo, ticket, agent, timeoutMs }) {
-  const { state } = load(repo, ticket)
+// A DEVELOPER's revision becomes a full commit ID; anything that is not a commit is refused by the gate.
+function normalise(repo, report) {
+  const raw = report.revision
+  let full = null
+  if (typeof raw === 'string' && /^[0-9a-f]{4,64}$/i.test(raw)) { try { full = revisionOf(repo, raw) } catch {} }
+  return full ? { ...report, revision: full } : { ...report, revision: null, unresolvedRevision: raw }
+}
+
+// Only a lost worker gets a successor (and counts toward the retry limit); a rejected reply's assignment is delivered again.
+export async function dispatch({ repo, ticket, bdArgs = [], agent, timeoutMs, killGraceMs }) {
+  const ctx = { repo, ticket, bdArgs }
+  const { records, state } = load(ctx)
   const need = needs(state)
   if (!need) return { outcome: 'closed', decision: state.decision }
   if (need.blocked) return { outcome: 'blocked', reason: need.blocked }
-  const assignmentId = token('ASG')
-  const nonce = token('NONCE')
-  const r = need.waitingOn.length
-    ? record(repo, ticket, { type: 'reassign', assignmentId: need.waitingOn[0], newAssignmentId: assignmentId, nonce })
-    : record(repo, ticket, { type: 'assign', role: need.role, requestId: `${need.stage}:c${need.cycle}:${need.revision ?? 'none'}:e${state.events.length}`, assignmentId, nonce })
-  if (!r.ok) return { outcome: 'rejected', reason: r.reason }
-  if (r.blocked) return { outcome: 'blocked', reason: r.state.blocked.reason }
-  const a = r.assignment
-  const reply = await askOnce({ command: agent, cwd: repo, prompt: brief(r.state, a), timeoutMs })
+  const waiting = need.waitingOn[0]
+  let s = state
+  let a
+  if (waiting && !lostBefore(records, waiting)) {
+    a = state.assignments[waiting]
+  } else {
+    const assignmentId = token('ASG')
+    const nonce = token('NONCE')
+    const r = waiting
+      ? record(ctx, { type: 'reassign', assignmentId: waiting, newAssignmentId: assignmentId, nonce })
+      : record(ctx, { type: 'assign', role: need.role, requestId: `${need.stage}:c${need.cycle}:${need.revision ?? 'none'}:e${state.events.length}`, assignmentId, nonce })
+    if (!r.ok) return { outcome: 'rejected', reason: r.reason }
+    if (r.blocked) return { outcome: 'blocked', reason: r.state.blocked.reason }
+    s = r.state
+    a = r.assignment
+  }
+  const reply = await askOnce({ command: agent, cwd: repo, prompt: brief(s, a), timeoutMs, killGraceMs })
   if (reply.lost) {
-    note(repo, ticket, { action: 'dispatch', ok: false, assignment: a.id, reason: reply.lost })
+    withLog(ctx, ({ append }) => append({ kind: 'action', action: 'dispatch', ok: false, lost: true, assignment: a.id, reason: reply.lost }))
     return { outcome: 'lost', assignment: a.id, reason: reply.lost }
   }
-  const res = record(repo, ticket, parseReply(reply.text, r.state))
+  let report = parseReply(reply.text, s)
+  if (['develop', 'dispose'].includes(a.stage)) report = normalise(repo, report)
+  const res = record(ctx, report)
   return { outcome: res.ok ? 'applied' : 'rejected', assignment: a.id, reason: res.reason, phase: res.state.phase }
 }
 
@@ -208,67 +297,117 @@ function closeReason(s) {
   return text
 }
 
-// The only path that closes a gated ticket: Beads refuses `bd close` while the gate bead is open.
-export function close({ repo, ticket, branch, bdArgs = [] }) {
-  return update(logPath(repo, ticket), (records) => {
+// Intent is logged before Beads is touched, and a failed close re-opens the afox gate, so the ticket stays blocked.
+export function close(ctx) {
+  const { repo, ticket, bdArgs = [] } = ctx
+  return withLog(ctx, ({ records, append }) => {
     const s = stateOf(records)
-    const tip = branch ? revisionOf(repo, branch) : null
+    const st = startOf(records)
+    const tip = tipOf(repo, st.branch)
+    const outcome = (ok, extra = {}) => append({ kind: 'action', action: 'close', ok, attempt: s.attempt, revision: tip, ...extra })
+    if (closedInBeads(records)) return { ok: true, reason: 'already closed through the gate' }
     let check
     if (!canClose(s)) check = { ok: false, reason: `the gate has not reached a decision (phase ${s.phase})` }
     else if (s.decision.outcome !== 'done') check = { ok: true }
-    else check = tip ? mergeCheck(s, tip) : { ok: false, reason: 'a done decision is checked against the branch tip; name the branch' }
-    if (check.ok) {
-      const reason = closeReason(s)
-      try { bd(repo, bdArgs, ['gate', 'resolve', startOf(records).beadsGate, '--reason', reason]) } catch {} // already resolved by an earlier, interrupted close
-      try { bd(repo, bdArgs, ['close', ticket, '--reason', reason]) } catch (e) { check = { ok: false, reason: e.message } }
+    else check = mergeCheck(s, tip)
+    if (!check.ok) { outcome(false, { reason: check.reason }); return check }
+
+    const interrupted = lastClose(records)?.intent === true
+    const before = beadsView(repo, bdArgs, ticket, st.beadsGate)
+    if (before.ticket === 'closed' && !interrupted) {
+      const reason = 'the ticket was closed outside the gate'
+      outcome(false, { reason })
+      return { ok: false, reason }
     }
-    const entry = { kind: 'action', action: 'close', ok: check.ok, ...(check.ok ? {} : { reason: check.reason }), attempt: s.attempt, revision: tip }
-    return { record: entry, result: check }
+    const reason = closeReason(s)
+    append({ kind: 'action', action: 'close', intent: true, attempt: s.attempt, revision: tip })
+    let resolvedHere = false
+    try {
+      if (before.ticket !== 'closed') {
+        if (!['closed', 'missing'].includes(before.gate)) { bd(repo, bdArgs, ['gate', 'resolve', st.beadsGate, '--reason', reason]); resolvedHere = true }
+        bd(repo, bdArgs, ['close', ticket, '--reason', reason])
+      }
+    } catch (e) {
+      if (resolvedHere) { try { bd(repo, bdArgs, ['reopen', st.beadsGate]) } catch {} }
+      outcome(false, { reason: e.message })
+      return { ok: false, reason: e.message }
+    }
+    outcome(true)
+    return { ok: true, reason }
   })
 }
 
-// Merge the branch tip into the checkout at repo only if the gate's decision covers that commit.
-export function merge({ repo, ticket, branch }) {
-  return update(logPath(repo, ticket), (records) => {
+// Merge the ticket branch's tip into the branch checked out at repo, only if the decision covers that tip.
+export function merge({ repo, ticket, into, bdArgs = [] }) {
+  return withLog({ repo, ticket, bdArgs }, ({ records, append }) => {
     const s = stateOf(records)
-    const tip = revisionOf(repo, branch)
-    let check = mergeCheck(s, tip)
+    const { branch } = startOf(records)
+    const tip = tipOf(repo, branch)
+    const head = run('git', ['symbolic-ref', '--quiet', '--short', 'HEAD'], repo).out || null
+    let check
+    if (!into) check = { ok: false, reason: 'merge needs --into <branch>' }
+    else if (into === branch) check = { ok: false, reason: `cannot merge ${branch} into itself` }
+    else if (head !== into) check = { ok: false, reason: `the checkout at ${repo} is on ${head ?? 'a detached HEAD'}, not ${into}` }
+    else check = mergeCheck(s, tip)
     if (check.ok) {
+      const before = git(repo, ['rev-parse', 'HEAD'])
       const r = run('git', ['merge', '--no-ff', '--no-edit', '--message', `Merge ${branch} for ${ticket} (afox gate: done at ${tip})`, tip], repo)
       if (!r.ok) {
         run('git', ['merge', '--abort'], repo)
         check = { ok: false, reason: `git merge failed: ${r.err || r.out}` }
+      } else {
+        const after = git(repo, ['rev-parse', 'HEAD'])
+        check = after === before ? { ok: true, upToDate: true } : { ok: true, mergeCommit: after }
       }
     }
-    const entry = { kind: 'action', action: 'merge', ok: check.ok, ...(check.ok ? {} : { reason: check.reason }), attempt: s.attempt, revision: tip }
-    return { record: entry, result: check }
+    const { ok, ...detail } = check
+    append({ kind: 'action', action: 'merge', ok, into: into ?? null, attempt: s.attempt, revision: tip, ...detail })
+    return check
   })
 }
 
-export function status({ repo, ticket }) {
-  const { records, state: s } = load(repo, ticket)
-  return { ticket: s.ticket, attempt: s.attempt, phase: s.phase, cycle: s.cycle, candidate: s.candidate, needs: needs(s), decision: s.decision, rejected: s.rejected.length, closedInBeads: closedInBeads(records), beadsGate: startOf(records).beadsGate }
+// Cross-checks Beads: a ticket or gate closed, resolved or unlinked outside the gate is reported.
+export function status(ctx) {
+  const { records, state: s, unanchored } = load(ctx)
+  const st = startOf(records)
+  const beads = beadsView(ctx.repo, ctx.bdArgs ?? [], s.ticket, st.beadsGate)
+  let violation = null
+  if (!closedInBeads(records) && lastClose(records)?.intent !== true) {
+    if (beads.ticket === 'closed') violation = 'closed outside the gate'
+    else if (beads.gate !== 'open') violation = `the afox gate ${st.beadsGate} is ${beads.gate}, outside the gate`
+  }
+  return {
+    ticket: s.ticket, branch: st.branch, attempt: s.attempt, phase: s.phase, cycle: s.cycle, candidate: s.candidate,
+    needs: needs(s), decision: s.decision, rejected: s.rejected.length, unanchored,
+    closedInBeads: closedInBeads(records), beads: { ticket: beads.ticket, gate: beads.gate, gateId: st.beadsGate }, violation,
+  }
 }
 
 // --- CLI ------------------------------------------------------------------------
 const USAGE = `usage: node gate/service.mjs <command> --repo <dir> --ticket <id> [options]
-  start    --criterion <text> (repeat)          create the Beads gate and the log
+  start    --branch <ticket branch> --criterion <text> (repeat)
+                                                create the Beads gate and the log
   dispatch --agent '<JSON array: command, args>' [--timeout-ms <n>]
                                                 assign the next stage to one ACP worker
   edit     --revision <commit>                  the checkout moved off the candidate (one-checkout mode)
   unblock                                       resume a blocked ticket
-  reopen                                        start the next attempt after a decision
-  close    [--branch <name>]                    close the Beads ticket if the gate allows it
-  merge    --branch <name>                      merge the branch tip if the gate allows it
-  status
-  --bd-arg <arg> (repeat) is passed to every bd call.`
+  reopen                                        start the next attempt after the branch moved past a done decision
+  close                                         close the Beads ticket if the gate allows it
+  merge    --into <branch>                      merge the ticket branch's tip into the checked-out branch
+  status                                        the gate's state, cross-checked with Beads
+  Every command takes --bd-arg <arg> (repeat), passed to every bd call.`
+
+const OPTIONS = { start: ['branch', 'criterion'], dispatch: ['agent', 'timeout-ms'], edit: ['revision'], unblock: [], reopen: [], close: [], merge: ['into'], status: [] }
 
 function parseArgs(argv) {
   const [command, ...rest] = argv
+  if (!OPTIONS[command]) throw new Error(USAGE)
+  const allowed = ['repo', 'ticket', 'bd-arg', ...OPTIONS[command]]
   const o = { command, criterion: [], 'bd-arg': [] }
   for (let i = 0; i < rest.length; i += 2) {
-    const k = rest[i]?.replace(/^--/, '')
-    if (!rest[i]?.startsWith('--') || i + 1 >= rest.length) throw new Error(`expected --option value at ${rest[i]}`)
+    const k = rest[i]?.startsWith('--') ? rest[i].slice(2) : null
+    if (!k || i + 1 >= rest.length) throw new Error(`expected --option value at ${rest[i]}`)
+    if (!allowed.includes(k)) throw new Error(`${command} takes no --${k}\n${USAGE}`)
     if (Array.isArray(o[k])) o[k].push(rest[i + 1])
     else o[k] = rest[i + 1]
   }
@@ -277,19 +416,16 @@ function parseArgs(argv) {
 
 async function main(argv) {
   const o = parseArgs(argv)
-  const repo = resolve(o.repo || '.')
-  const { ticket } = o
-  const bdArgs = o['bd-arg']
+  const ctx = { repo: resolve(o.repo || '.'), ticket: o.ticket, bdArgs: o['bd-arg'] }
   switch (o.command) {
-    case 'start': return start({ repo, ticket, criteria: o.criterion, bdArgs })
-    case 'dispatch': return dispatch({ repo, ticket, agent: JSON.parse(o.agent), timeoutMs: o['timeout-ms'] ? Number(o['timeout-ms']) : undefined })
-    case 'edit': return record(repo, ticket, { type: 'edit', revision: revisionOf(repo, o.revision) })
-    case 'unblock': return record(repo, ticket, { type: 'unblock' })
-    case 'reopen': return reopen({ repo, ticket })
-    case 'close': return close({ repo, ticket, branch: o.branch, bdArgs })
-    case 'merge': return merge({ repo, ticket, branch: o.branch })
-    case 'status': return status({ repo, ticket })
-    default: throw new Error(USAGE)
+    case 'start': return start({ ...ctx, branch: o.branch, criteria: o.criterion })
+    case 'dispatch': return dispatch({ ...ctx, agent: JSON.parse(o.agent), timeoutMs: o['timeout-ms'] ? Number(o['timeout-ms']) : undefined })
+    case 'edit': return record(ctx, { type: 'edit', revision: revisionOf(ctx.repo, o.revision) })
+    case 'unblock': return record(ctx, { type: 'unblock' })
+    case 'reopen': return reopen(ctx)
+    case 'close': return close(ctx)
+    case 'merge': return merge({ ...ctx, into: o.into })
+    case 'status': return status(ctx)
   }
 }
 
@@ -298,7 +434,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     (r) => {
       const { state, ...shown } = r ?? {}
       console.log(JSON.stringify(shown, null, 1))
-      process.exitCode = shown.ok === false || ['lost', 'rejected', 'blocked'].includes(shown.outcome) ? 1 : 0
+      process.exitCode = shown.ok === false || shown.violation || ['lost', 'rejected', 'blocked'].includes(shown.outcome) ? 1 : 0
     },
     (e) => { console.error(e.message); process.exitCode = 2 },
   )

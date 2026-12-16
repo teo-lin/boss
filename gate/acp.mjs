@@ -2,24 +2,27 @@
 
 import { spawn } from 'node:child_process'
 
-export function askOnce({ command, cwd, prompt, timeoutMs = 120_000 }) {
+export function askOnce({ command, cwd, prompt, timeoutMs = 120_000, killGraceMs = 2_000 }) {
   return new Promise((resolve) => {
     const [cmd, ...args] = command
-    const p = spawn(cmd, args, { cwd, stdio: ['pipe', 'pipe', 'ignore'] })
+    // Its own process group, so stopping the worker also stops the children it started.
+    const p = spawn(cmd, args, { cwd, stdio: ['pipe', 'pipe', 'ignore'], detached: true })
     const pending = new Map()
     let buf = ''
     let id = 0
     let text = ''
     let done = false
+    const signal = (sig) => { try { process.kill(-p.pid, sig) } catch {} }
 
     const finish = (result) => {
       if (done) return
       done = true
       clearTimeout(timer)
-      if (p.exitCode !== null || p.signalCode !== null) return resolve(result)
-      p.once('exit', () => resolve(result))
+      if (!p.pid || p.exitCode !== null || p.signalCode !== null) { signal('SIGKILL'); return resolve(result) }
+      const hard = setTimeout(() => signal('SIGKILL'), killGraceMs)
+      p.once('exit', () => { clearTimeout(hard); signal('SIGKILL'); resolve(result) })
       p.stdin.end()
-      p.kill()
+      signal('SIGTERM')
     }
     const timer = setTimeout(() => finish({ lost: `no reply within ${timeoutMs} ms` }), timeoutMs)
     p.on('error', (e) => finish({ lost: e.message }))
@@ -39,8 +42,10 @@ export function askOnce({ command, cwd, prompt, timeoutMs = 120_000 }) {
         let m
         try { m = JSON.parse(line) } catch { continue }
         if (m.id !== undefined && !m.method) { pending.get(m.id)?.(m); pending.delete(m.id) }
-        // Unattended: a permission request is declined, never granted.
-        else if (m.method === 'session/request_permission') write({ id: m.id, result: { outcome: { outcome: 'cancelled' } } })
+        else if (m.method === 'session/request_permission') {
+          const no = m.params?.options?.find((o) => String(o.kind).startsWith('reject')) // unattended: decline, never grant
+          write({ id: m.id, result: { outcome: no ? { outcome: 'selected', optionId: no.optionId } : { outcome: 'cancelled' } } })
+        }
         else if (m.method === 'session/update' && m.params?.update?.sessionUpdate === 'agent_message_chunk') text += m.params.update.content?.text ?? ''
       }
     })
