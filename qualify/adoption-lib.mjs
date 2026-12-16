@@ -1,7 +1,7 @@
 // Adoption gate plumbing: Goose, Codex and the fake agent as recorded Kandev custom agents; replies matched by nonce, never by turn.
 
 import { spawnSync } from 'node:child_process'
-import { chmodSync, existsSync, lstatSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { constants, homedir } from 'node:os'
 import { randomBytes } from 'node:crypto'
 import { dirname, join } from 'node:path'
@@ -21,11 +21,28 @@ export function memoryFreePercent() {
   return m ? Number(m[1]) : null
 }
 
+const UNIT_GB = { B: 1 / 2 ** 30, K: 1 / 2 ** 20, M: 1 / 2 ** 10, G: 1, T: 2 ** 10 }
+// top's MEM column per process, largest first; top cuts the command to 16 characters.
+export function topMemory(n = 8) {
+  const out = spawnSync('/usr/bin/top', ['-l', '1', '-o', 'mem', '-stats', 'pid,command,mem'], { encoding: 'utf8' }).stdout || ''
+  const rows = []
+  for (const line of out.split('\n')) {
+    const m = line.match(/^\s*(\d+)\s+(.+?)\s+([\d.]+)([BKMGT])[+-]?\s*$/)
+    if (m) rows.push({ pid: Number(m[1]), command: m[2], gb: Math.round(Number(m[3]) * UNIT_GB[m[4]] * 100) / 100 })
+  }
+  return rows.sort((a, b) => b.gb - a.gb).slice(0, n)
+}
+
+// The Docker VM's memory never shows as free, and a model load beside a large one froze this Mac.
+export const virtualizationGb = () => Math.max(0, ...topMemory(50).filter((r) => r.command.startsWith('com.apple.Virtua')).map((r) => r.gb))
+
 // A model load with too little free memory can freeze a 16 GB Mac.
-export function requireFreeMemory(floor, what) {
+export function requireFreeMemory(floor, what, vmLimitGb = 2) {
   const free = memoryFreePercent()
-  log(`memory free ${free}% before ${what}`)
+  const vm = virtualizationGb()
+  log(`memory free ${free}%, largest virtual machine ${vm} GB, before ${what}`)
   if (free === null || free < floor) throw new Error(`memory free ${free}% is below ${floor}%; not loading the model for ${what}`)
+  if (vm > vmLimitGb) throw new Error(`a virtual machine uses ${vm} GB, more than ${vmLimitGb} GB; not loading the model for ${what}`)
   return free
 }
 
@@ -37,11 +54,50 @@ export async function ollamaPs(host) {
 export async function ollamaSnapshot(host) {
   let version = null
   try { version = (await (await fetch(`http://${host}/api/version`)).json()).version } catch {}
-  return { at: new Date().toISOString(), version, ps: await ollamaPs(host), memoryFreePercent: memoryFreePercent() }
+  return { at: new Date().toISOString(), version, ps: await ollamaPs(host), memoryFreePercent: memoryFreePercent(), top: topMemory(6) }
 }
 
 export async function unloadModel(host, model) {
   try { await fetch(`http://${host}/api/generate`, { method: 'POST', body: JSON.stringify({ model, keep_alive: 0 }) }) } catch {}
+}
+
+export function swapUsedGb() {
+  const m = (spawnSync('/usr/sbin/sysctl', ['vm.swapusage'], { encoding: 'utf8' }).stdout || '').match(/used = ([\d.]+)([MG])/)
+  return m ? Math.round(Number(m[1]) / (m[2] === 'M' ? 1024 : 1) * 100) / 100 : null
+}
+
+// On a breach, agents die before the unload, or one would ask Ollama to load the model again.
+export function startMemoryGuard({ file, ollama, model, minFreePct = 10, maxSwapGb = 4, maxSwapGrowGb = 1, everyMs = 10_000, onBreach = () => {} }) {
+  const recent = []
+  let busy = false
+  const timer = setInterval(async () => {
+    if (busy) return
+    busy = true
+    try {
+      const models = (await ollamaPs(ollama)).models || []
+      if (!models.length) return
+      const s = {
+        at: new Date().toISOString(), free: memoryFreePercent(), swapGb: swapUsedGb(),
+        ollamaGb: Math.round(topMemory(1000).filter((r) => r.command.startsWith('ollama')).reduce((n, r) => n + r.gb, 0) * 100) / 100,
+        models: models.map((m) => ({ name: m.name, sizeGb: Math.round(m.size / 2 ** 30 * 100) / 100, context: m.context_length ?? null })),
+      }
+      recent.push(s)
+      while (recent.length && Date.parse(s.at) - Date.parse(recent[0].at) > 60_000) recent.shift()
+      const grow = s.swapGb - Math.min(...recent.map((r) => r.swapGb))
+      const why = s.free !== null && s.free < minFreePct ? `free ${s.free}% < ${minFreePct}%`
+        : s.swapGb > maxSwapGb ? `swap ${s.swapGb} GB > ${maxSwapGb} GB`
+          : grow > maxSwapGrowGb ? `swap grew ${grow.toFixed(2)} GB within 1 minute` : null
+      appendFileSync(file, JSON.stringify(why ? { ...s, breach: why } : s) + '\n')
+      if (!why) return
+      log(`MEMORY FLOOR BREACHED: ${why}; stopping the run`)
+      const { descendants } = await import('../gate/acp.mjs')
+      for (const d of descendants(process.pid)) { try { process.kill(d.pid, 'SIGKILL') } catch {} }
+      await unloadModel(ollama, model)
+      try { onBreach() } finally { process.exit(3) }
+    } finally { busy = false }
+  }, everyMs)
+  timer.unref()
+  return { stop: () => clearInterval(timer) }
 }
 
 // --- the disposable repository: Kandev runs agents inside it, so only one this file made is accepted ---
@@ -71,20 +127,64 @@ const git = (repo, ...a) => spawnSync('git', ['-C', repo, ...a], { encoding: 'ut
 // A refusal to touch a repository; the runners print its message as one line, without a stack.
 export class RepoRefusal extends Refusal {}
 
-export function initDisposableRepo(dir) {
+// Version 2 of the shelf ticket, in Beads: says the file does not exist yet, and asks for distinct, non-blank titles and no other keys.
+export const SHELF_TICKET = {
+  title: 'Shelf data file',
+  description: 'Reply with the content that a new file `shelf.json` must have. The file does not exist yet. Do not create it: give its content in your reply.',
+  acceptance: [
+    'Criterion 1: a JSON object with one key, `books`. It holds an array of exactly 3 objects. Each object has `title` (a non-blank string) and `year` (an integer), and no keys other than `title`, `year` and `shelf`. The 3 titles are all different.',
+    'Criterion 2: each book also has `shelf`, one of "A", "B" or "C", and the array is sorted by `year`, oldest first.',
+  ].join('\n'),
+}
+
+// bd init commits agent files into an enclosing git repository, so the database lives beside the repository, never inside one.
+export function initBeads(root, prefix) {
+  if (existsSync(root)) throw new RepoRefusal(`${root} already exists`)
+  const parent = dirname(root)
+  mkdirSync(parent, { recursive: true })
+  if (spawnSync('git', ['rev-parse', '--is-inside-work-tree'], { cwd: parent }).status === 0) throw new RepoRefusal(`${parent} is inside a git repository; refusing to run bd init there`)
+  mkdirSync(join(root, 'home'), { recursive: true })
+  const beadsDir = join(root, '.beads')
+  const env = { ...process.env, HOME: join(root, 'home'), BEADS_DIR: beadsDir }
+  const bd = (...a) => {
+    const r = spawnSync('bd', a, { cwd: root, env, encoding: 'utf8' })
+    if (r.status !== 0) throw new Error(`bd ${a[0]}: ${(r.stderr || r.stdout).trim()}`)
+    return r.stdout.trim()
+  }
+  bd('init', '--prefix', prefix, '--non-interactive', '--skip-hooks', '--sandbox', '--quiet')
+  return { beadsDir, bd }
+}
+
+// The marker's content: {} for a repository made before Beads, else where its ticket lives.
+export function disposableInfo(repo) {
+  try { return JSON.parse(readFileSync(join(repo, '.git', MARKER), 'utf8')) } catch { return {} }
+}
+
+export function initDisposableRepo(dir, { beads = false } = {}) {
   // Checked before any git command: with GIT_DIR set, "git commit" would write into that other repository.
   const envProblem = gitEnvProblem()
   if (envProblem) throw new RepoRefusal(envProblem)
   if (existsSync(join(dir, '.git'))) throw new RepoRefusal(`${dir} is already a git repository`)
+  let info = {}
+  if (beads) {
+    const { beadsDir, bd } = initBeads(`${dir}-beads`, 'shelf')
+    const readme = bd('create', 'Add a README', '--description', 'Done in the first commit.', '--silent', '--sandbox')
+    bd('close', readme, '--reason', 'done in the first commit', '--sandbox')
+    const ticket = bd('create', SHELF_TICKET.title, '--description', SHELF_TICKET.description, '--acceptance', SHELF_TICKET.acceptance, '--priority', '1', '--silent', '--sandbox')
+    bd('create', 'Shelf labels', '--description', 'Print one label per shelf. Not part of this test.', '--silent', '--sandbox')
+    info = { taskVersion: 2, ticket, beadsDir }
+  }
   mkdirSync(dir, { recursive: true })
-  writeFileSync(join(dir, 'README.md'), '# Bookshelf\n\nA disposable repository for an agent hand-off test. The tickets are in `TICKETS.md`.\n')
-  writeFileSync(join(dir, 'TICKETS.md'), TICKETS)
-  for (const a of [['init', '--initial-branch=main', '--quiet'], ['add', '--all'], ['commit', '--quiet', '--message', 'T-1: README and tickets']]) {
+  writeFileSync(join(dir, 'README.md'), beads
+    ? '# Bookshelf\n\nA disposable repository for an agent hand-off test. The tickets are in a Beads database: read one with `bd --readonly show <id>`.\n'
+    : '# Bookshelf\n\nA disposable repository for an agent hand-off test. The tickets are in `TICKETS.md`.\n')
+  if (!beads) writeFileSync(join(dir, 'TICKETS.md'), TICKETS)
+  for (const a of [['init', '--initial-branch=main', '--quiet'], ['add', '--all'], ['commit', '--quiet', '--message', beads ? 'README' : 'T-1: README and tickets']]) {
     const r = git(dir, ...a)
     if (r.status !== 0) throw new Error(`git ${a[0]}: ${r.stderr}`)
   }
   // Inside .git, so agents never see it and the revision does not change.
-  writeFileSync(join(dir, '.git', MARKER), 'created by qualify/adoption-lib.mjs\n')
+  writeFileSync(join(dir, '.git', MARKER), beads ? JSON.stringify(info) + '\n' : 'created by qualify/adoption-lib.mjs\n')
   return dir
 }
 
@@ -123,7 +223,16 @@ export function onSignals(cleanup) {
 
 // --- agents ------------------------------------------------------------------------
 // kind: goose | codex | fake. Each gets a shim so Kandev's space-split command stays one path.
-export async function registerAgent(k, kind, { outDir, wireDir, model, proxyPort, codexModel, codexEffort, codexBridge, writable = [], fakeFlags = '' }) {
+export async function registerAgent(k, kind, opts) {
+  const { shim, env } = writeAgentShim(kind, { ...opts, home: k.home })
+  const agent = await k.api('POST', '/api/v1/agents/tui', { display_name: `adoption-${kind}`, protocol: 'acp', command: shim })
+  const profileId = agent.profiles?.[0]?.id
+  if (!profileId) throw new Error(`no profile for ${kind}: ${JSON.stringify(agent).slice(0, 200)}`)
+  return { kind, profileId, env }
+}
+
+// home holds the throwaway Goose profile and CODEX_HOME; codexAuth is the login to link, read before any HOME override.
+export function writeAgentShim(kind, { home, outDir, wireDir, model, proxyPort, codexModel, codexEffort, codexBridge, codexSandbox = 'workspace-write', writable = [], fakeFlags = '', extraEnv = {}, codexAuth = join(homedir(), '.codex', 'auth.json') }) {
   const shimDir = join(outDir, 'shim')
   mkdirSync(shimDir, { recursive: true })
   let env = {}, real, args = ''
@@ -131,19 +240,18 @@ export async function registerAgent(k, kind, { outDir, wireDir, model, proxyPort
     real = '/opt/homebrew/bin/goose'
     args = 'acp'
     env = {
-      GOOSE_PATH_ROOT: join(k.home, 'goose'), GOOSE_PROVIDER: 'ollama', GOOSE_MODEL: model,
+      GOOSE_PATH_ROOT: join(home, 'goose'), GOOSE_PROVIDER: 'ollama', GOOSE_MODEL: model,
       OLLAMA_HOST: `http://127.0.0.1:${proxyPort}`, GOOSE_MODE: 'auto', GOOSE_DISABLE_KEYRING: '1', GOOSE_TELEMETRY_ENABLED: 'false',
     }
   } else if (kind === 'codex') {
     // A throwaway CODEX_HOME keeps the user's MCP servers, hooks and history out; only the login is shared.
-    const codexHome = join(k.home, 'codex-home')
+    const codexHome = join(home, 'codex-home')
     mkdirSync(codexHome, { recursive: true })
-    const auth = join(homedir(), '.codex', 'auth.json')
-    if (!existsSync(join(codexHome, 'auth.json'))) symlinkSync(auth, join(codexHome, 'auth.json'))
+    if (!existsSync(join(codexHome, 'auth.json'))) symlinkSync(codexAuth, join(codexHome, 'auth.json'))
     const roots = writable.map((p) => JSON.stringify(p)).join(', ')
     writeFileSync(join(codexHome, 'config.toml'), [
       `model = ${JSON.stringify(codexModel)}`, `model_reasoning_effort = ${JSON.stringify(codexEffort)}`,
-      'approval_policy = "never"', 'sandbox_mode = "workspace-write"',
+      'approval_policy = "never"', `sandbox_mode = ${JSON.stringify(codexSandbox)}`,
       '[sandbox_workspace_write]', `writable_roots = [${roots}]`, '',
     ].join('\n'))
     real = codexBridge
@@ -153,16 +261,15 @@ export async function registerAgent(k, kind, { outDir, wireDir, model, proxyPort
     args = `'${FAKE_AGENT}' ${fakeFlags} --state '${join(outDir, `fake-state-${kind}.json`)}'`
     env = { ACP_RECORD: '1' }
   }
+  env = { ...env, ...extraEnv }
   const exports = Object.entries(env).map(([n, v]) => `export ${n}='${v}'\n`).join('')
   const shim = join(shimDir, `agent-${kind}`)
   writeFileSync(shim, `#!/bin/sh\n${exports}exec '${process.execPath}' '${join(HERE, 'acp-recorder.mjs')}' '${real}' '${wireDir}' ${args} "$@"\n`)
   chmodSync(shim, 0o755)
-  const agent = await k.api('POST', '/api/v1/agents/tui', { display_name: `adoption-${kind}`, protocol: 'acp', command: shim })
-  const profileId = agent.profiles?.[0]?.id
-  if (!profileId) throw new Error(`no profile for ${kind}: ${JSON.stringify(agent).slice(0, 200)}`)
-  return { kind, profileId, env }
+  return { shim, env }
 }
 
+// k is a Kandev handle, or any { home } given to writeAgentShim.
 export function removeCodexAuthLink(k) {
   const link = join(k.home, 'codex-home', 'auth.json')
   const r = spawnSync('/usr/bin/stat', ['-f', '%HT', link], { encoding: 'utf8' })

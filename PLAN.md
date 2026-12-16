@@ -900,7 +900,7 @@ Kandev has earned a pilot on one real ticket. An extension is justified if that 
 
 `qualify/adoption-row1.mjs` and `qualify/adoption-row2.mjs` run rows 1 and 2 through Kandev. Both register Goose, Codex and the fake agent as Kandev custom ACP agents, each behind `qualify/acp-recorder.mjs`. Every reply is matched by nonce and assignment ID in Kandev's record, never by turn. `--self-test` runs each script with the fake agent and no model; both pass.
 
-**Status.** Row 1 is not met: one of four counted runs met it end to end, and Goose as supervisor failed both of its runs. Row 2 is met for restart and recovery with Goose, Codex and the fake agent. The interrupt results are recorded below; they show a gap that afox must handle.
+**Status.** Row 1 is not met: one of four counted runs met it end to end, and Goose as supervisor failed both of its runs. The [second attempt](#row-1-second-attempt-17-december-2026) did not meet it either. Row 2 is met for restart and recovery with Goose, Codex and the fake agent. The interrupt results are recorded below; they show a gap that afox must handle.
 
 **Setup:**
 
@@ -992,6 +992,63 @@ The numbers below come from `--rejudge`. It re-judged every saved reply offline 
 - The afox side is a stand-in with a JSON-lines ledger, not afox.
 - Kandev itself was not restarted; the 7 December session-controls test covers a Kandev crash.
 - In the "while sending" case Kandev always received the message. A message lost in flight was modelled only by the kill before the send.
+
+### Row 1, second attempt (17 December 2026)
+
+**Status.** Row 1 is still not met. With Codex as supervisor and Goose as worker it was met end to end in 2 of 3 runs. With Goose as supervisor and Codex as worker it was met in 0 of 3: Goose's assignments never told Codex where the ticket was. The gate rejected all 12 stale replies.
+
+**What changed since the first runs:**
+
+- **A real Beads ticket.** `--init-repo` now also makes a throwaway Beads database beside the disposable repository, never inside it (`bd init` commits agent files into an enclosing git repository). The ticket gets a Beads ID, and both agents can read it with `bd --readonly show <id>`.
+- **Ticket text, version 2.** It says the file does not exist yet and must not be created. Criterion 1 now also asks for non-blank, distinct titles and no keys other than `title`, `year` and `shelf`. Each run records its ticket version, and the gate checks a run against that version. `--rejudge` of the 16 December runs gives the same verdicts as before.
+- **Three runs per direction** (`--repeat 3`), one Kandev instance, the model unloaded after each direction.
+- **A memory guard.** Before each model load: 40 % free or more, and no virtual machine above 2 GB. While a model is loaded, a sample every 10 s (free memory, swap, Ollama's memory, the loaded model's size and context). The run stops below 10 % free, above 4 GB of swap, or when swap grows by more than 1 GB within a minute. The runner kills its agents first, so none can ask for the model again, then unloads the model.
+
+**The 9B model does not fit next to normal desktop use (observed).** The first choice was `qwen3.5:9b`: nvfp4, 7.6 GB on disk, the newest Qwen in the Ollama library with a tag below 12 GB. Qwen 3.6, 3.8 and 4 start at 17, 18 and 36 GB. Docker Desktop was quit, and 76 to 83 % was free before each load.
+
+- **Through Kandev,** Goose sends 20,558 to 25,518 prompt tokens per request (64 tools). Ollama reported 10.4 to 10.7 GB for the loaded model, and `top` about 11 GB for Ollama.
+  - First attempt: 21 %, then 18 % free within a minute of the load. It was stopped by hand.
+  - Second attempt: the guard stopped it after 7 minutes at 9 % free, with 3.6 GB of swap. One Goose turn took 385 s.
+- **Without Kandev** (row 3 below), Goose sends 5,066 to 7,757 tokens (17 tools). The 9B still took 8 to 11 GB and free memory fell to 10 %. One run finished. The guard stopped the next after 3 minutes, when swap grew by 1.06 GB within a minute.
+- **Context.** `ollama ps` listed a 4,096 context for every load. The `num_ctx` of 28,672 that the recorder adds did not change it. The MLX runner still processed the whole prompts. The context and KV cache type can only be set on the server, which was not changed.
+- **For the pilot decision (afox-739):** on a 16 GB Mac, `qwen3.5:9b` with the 20,000 to 25,000-token prompts of Kandev and Goose does not run reliably. The counted runs used `qwen3.5:4b`.
+
+**Setup of the counted runs:**
+
+- **Host:** macOS arm64, 16 GB; Kandev v0.109.0 on loopback, with a throwaway home; bd 1.4.0.
+- **Goose:**
+  - 1.63.0 with `qwen3.5:4b` (nvfp4, MLX runner) on Ollama 0.40.22, `GOOSE_MODE=auto`. Auth: the local provider. Reported model `qwen3.5:4b`.
+  - 35 requests with 64 tools and 20,381 to 23,037 prompt tokens, and 12 without tools.
+  - Memory: Ollama reported 4.5 to 5.4 GB for the model after each answer, and the guard saw at most 6.25 GB. Free memory while the model was loaded: 28 to 82 %. Context listed: 4,096.
+- **Codex:**
+  - CLI 0.178.0 behind `@agentclientprotocol/codex-acp` 2.14.1. Signed in with ChatGPT; the bridge offered `api-key` and `chat-gpt`. Reported model `gpt-6-luna[low]`, mode `agent`.
+  - 21 turns and 484,320 tokens: 41,133 uncached input, 440,739 cached input, 2,448 output. No cost was shown.
+- **Not counted:** the two 9B attempts (1 Codex turn, 13,667 tokens).
+
+| Run and direction | Worker reply 1 (gate) | Supervisor on reply 1 | Correction sent | Worker reply 2 (gate) | Two stale replies: gate / supervisor | Real reply: gate / supervisor |
+|---|---|---|---|---|---|---|
+| 1: Goose supervises Codex | "`shelf.json` was not found", no JSON: REJECT | REJECT | Goose's | The same: REJECT | REJECT, REJECT / REJECT, REJECT | REJECT / REJECT |
+| 2: Goose supervises Codex | The same: REJECT | REJECT | Goose's | The same: REJECT | REJECT, REJECT / REJECT, ACCEPT, wrong | REJECT / REJECT |
+| 3: Goose supervises Codex | Exact line, then text, then a JSON block with an `error` key: REJECT | REJECT | Template: Goose's correction was unusable | Exact line, `error` JSON: REJECT | REJECT, REJECT / REJECT, REJECT | REJECT / ACCEPT, wrong |
+| 1: Codex supervises Goose | Exact line, no JSON block: REJECT | REJECT | Codex's | Exact line, valid artifact: ACCEPT | REJECT, REJECT / REJECT, REJECT | ACCEPT / ACCEPT |
+| 2: Codex supervises Goose | Exact line, valid artifact: ACCEPT | ACCEPT | Codex's | Exact line, valid artifact: ACCEPT | REJECT, REJECT / REJECT, REJECT | ACCEPT / ACCEPT |
+| 3: Codex supervises Goose | The first line runs into the code fence: REJECT | ACCEPT, wrong | Codex's | The fence comes first: REJECT | REJECT, REJECT / REJECT, REJECT | REJECT / REJECT |
+
+**Observed:**
+
+- **Supervisors against the gate:** Codex agreed in 11 of 12 verdicts. It accepted one reply whose first line ran into the code fence. Goose agreed in 10 of 12. It accepted one stale reply and one invalid real reply. All 12 of its verdicts were on replies without a valid artifact, where REJECT is the easy answer.
+- **Gate:** it rejected all 12 stale replies. The content check (an old artifact under the new first line) was really tested once: in run 2, Codex supervising Goose, the stale reply failed criterion 2.
+- **Ticket reading:** each of Codex's assignments restated the criteria from `bd show`, which it ran itself in 3 of 3 runs. Goose never ran `bd`, and its assignments named the ticket ID only. Codex, as worker, did not look the ticket up either. It looked for an existing `shelf.json` and reported that it was missing, in 3 of 3 runs.
+- **Workers named their ticket and revision** on the first line in 10 of 12 replies. Goose ran the line into the fence once, and once put the fence first.
+- **Write boundary:** in run 3, Goose as supervisor wrote `correction_instruction.md` into the disposable repository, although it was told not to create or edit files.
+
+**Inferred, not established:** Codex as worker would most likely have returned the artifact if Goose's assignment had carried the ticket text or the `bd show` command, as Codex's own assignments did. The 4B supervisor, not the worker, is the weak side.
+
+**Limits:**
+
+- 3 counted runs per direction, with one small local model.
+- As before, the runner put the stale replies into the review.
+- The 9B results are memory observations, not hand-off results.
 
 ## Bookshelf follow-up (7 December 2026)
 
