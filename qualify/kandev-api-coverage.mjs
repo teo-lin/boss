@@ -16,7 +16,7 @@
 // Isolation as in kandev-lib.mjs: nothing reaches the user's own Kandev or agents.
 
 import { writeFileSync } from 'node:fs'
-import { isAlive, log, parseArgs, readAgentLog, sleep, startKandev, waitFor } from './kandev-lib.mjs'
+import { isAlive, log, parseArgs, readAgentLog, reportError, sleep, startKandev, waitFor } from './kandev-lib.mjs'
 
 const LIVE = ['RUNNING', 'STARTING', 'WAITING_FOR_INPUT']
 
@@ -295,4 +295,4 @@ async function main() {
 
 main()
   .then((ok) => { process.exitCode = ok ? 0 : 1 })
-  .catch((e) => { console.error(e); process.exitCode = 2 })
+  .catch((e) => { reportError('kandev-api-coverage', e); process.exitCode = 2 })

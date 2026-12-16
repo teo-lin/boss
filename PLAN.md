@@ -905,7 +905,7 @@ Kandev has earned a pilot on one real ticket. An extension is justified if that 
 **Setup:**
 
 - **Host:** macOS arm64, 16 GB. Kandev v0.109.0 on loopback, with a throwaway home.
-- **Repository:** disposable, local only, no remote. It holds a README and a ticket list. Ticket T-2 asks for a `shelf.json` artifact with two acceptance criteria. Kandev ran each agent with this repository itself as its working directory, not a worktree. The runner now refuses a repository that has a git remote or that `--init-repo` did not make.
+- **Repository:** disposable, local only, no remote. It holds a README and a ticket list. Ticket T-2 asks for a `shelf.json` artifact with two acceptance criteria. Kandev ran each agent with this repository itself as its working directory, not a worktree. The runner now refuses a repository that has a git remote, that `--init-repo` did not make, or where git fails, and prints the reason as one line.
 - **Goose:** 1.63.0 with `qwen3.5:4b` (MLX runner, nvfp4) on the existing local Ollama, `GOOSE_MODE=auto`. The recorder logged 45 chat requests:
   - 31 carried 64 tools, Kandev's included, and 20,290 to 23,127 prompt tokens. 5 of them are from the uncounted run 1.
   - 14 carried no tools and 1,849 to 2,642 prompt tokens. **Assumption:** these are Goose's own session-naming calls.
@@ -959,6 +959,9 @@ The numbers below come from `--rejudge`. It re-judged every saved reply offline 
 - 2 counted runs per direction, one model per harness.
 - The stale replies were put into the supervisor's review by the runner. Kandev's misfiling did not produce them; the model-free attribution test covers that.
 - The supervisor was told the expected first line, so rejecting the unchanged stale reply needs only a string comparison. The "stale, new line" reply needs a check of the content.
+- The gate also rejects a "stale, new line" reply only by its content: the old artifact fails criterion 2. If a worker's first reply already met criterion 2, the same reply under the new first line would pass the gate. The gate cannot tell an old artifact from a new one with the same content.
+- **Accepted:** the gate checks only what ticket T-2 states. It accepts a blank title, two identical books, and extra fields in a book, because the ticket text does not forbid them. The ticket and the criteria were not made stricter: the saved runs used this ticket text, and a stricter gate would re-judge them against rules the agents never saw. The row tests the hand-off of an assignment and a correction, not data quality.
+- **For future runs:** a new version of T-2 that asks for non-blank, distinct titles and only `title`, `year` and `shelf` per book, with the gate criteria tied to each task version, so that `--rejudge` of old runs still uses the old text.
 - That content check was really tested only once: in run 2, Goose supervising Codex. In the other 3 runs the first reply had no valid artifact: invalid JSON, no JSON block, or, in run 3 with Codex supervising Goose, a JSON block that the runner's header replacement overwrote. The runner now inserts the header above a reply that has none.
 
 **Row 2, interrupt.** The worker is asked to run `sh -c 'echo $$ > <pid file>; exec sleep 300'` with its shell tool. Once the child has run for 3 s, the runner sends `agent.cancel_turn`. It checks the child 2 s and 10 s later, then sends `session.stop` and checks again 3 s later. The fake agent starts a detached child instead and keeps streaming.
@@ -1076,8 +1079,9 @@ If Kandev's record still files output under the wrong turn with no truncation, t
   - LATE OUTPUT SEEN if content goes out after that reply: between turns, as an update to a tool call P1 started, or tagged as P1 output.
   - SUSPECT if P2's reply is not exactly the requested nonce line. Untagged stale text after P2 can only be caught this way, so the P2 content is saved for a manual check.
   - Otherwise NOT SEEN.
-- **Self-test:** `--self-test` uses the fake agent and no model. It reports LATE OUTPUT SEEN for late output before and after P2, SUSPECT for a stale answer to P2, and NOT SEEN for a clean agent.
-- **Model-free test on v0.109.0:** same result as v0.106.0, also in a repeat with Kandev's HOME isolated. `live-late`, `live-late-tool`, `resume-late` and `resume-late-unsaved` still file P1 output under P2's turn. The Kandev bug is not fixed.
+  - A line from the agent after the cancel that is cut short and is not valid JSON cannot be judged. It does not change the verdict, but the result lists it as a warning for a manual check.
+- **Self-test:** `--self-test` uses the fake agent and no model. It reports LATE OUTPUT SEEN for late output before and after P2, SUSPECT for a stale answer to P2, and NOT SEEN for a clean agent. Two offline cases check that a failed Kandev start leaves no temporary home, and that a cut-short line after the cancel gives a warning.
+- **Model-free test on v0.109.0:** same result as v0.106.0. `live-late`, `live-late-tool`, `resume-late` and `resume-late-unsaved` still file P1 output under P2's turn. The Kandev bug is not fixed. A repeat gave the same result with Kandev's HOME isolated. That repeat ran on the code before commit `e7fd2c6`, when every Kandev start isolated HOME. HOME isolation is now opt-in, and the attribution test keeps the real HOME.
 
 | Run | Counted repetitions: cancel point | Verdict | Goose's own order |
 |---|---|---|---|

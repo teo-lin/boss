@@ -2,13 +2,14 @@
 // Bookshelf runs (b) and (c) through Kandev: does the agent send content after a cancelled turn? macOS/Linux only.
 
 import { spawnSync } from 'node:child_process'
-import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { createServer, request } from 'node:http'
+import { createServer as createNetServer } from 'node:net'
 import { randomBytes } from 'node:crypto'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { log, parseArgs, readAgentLog, sleep, startKandev, waitFor } from './kandev-lib.mjs'
+import { log, parseArgs, readAgentLog, reportError, sleep, startKandev, waitFor } from './kandev-lib.mjs'
 
 const USAGE = `usage:
   node qualify/kandev-bookshelf.mjs --kandev <kandev> --out-dir <folder> [--plan b:slowtool,c:thought,...]
@@ -83,7 +84,7 @@ export function startOllamaRecorder(dir, { upHost, upPort, proxyPort, numCtx = n
 export function wireEvents(dir) {
   if (!existsSync(dir)) return []
   return readdirSync(dir).filter((f) => f.startsWith('agent-')).flatMap((f) => readAgentLog(join(dir, f)).map((e) => ({ ...e, file: f })))
-    .sort((a, b) => a.t - b.t)
+    .sort((a, b) => (Number.isNaN(a.t) - Number.isNaN(b.t)) || a.t - b.t)
 }
 const updText = (u) => u?.content?.text ?? (u?.content ? JSON.stringify(u.content) : '') ?? ''
 const iso = (t) => (t ? new Date(t).toISOString() : null)
@@ -118,6 +119,12 @@ export function judge(events, { since, until = Infinity, nonce, expectedLine = n
   else if (p1Reply.t < cancel.t) invalid = `P1 ended ${cancel.t - p1Reply.t} ms before the cancel (${p1Outcome})`
   else if (p1Outcome !== 'cancelled') invalid = `P1 reply after the cancel was "${p1Outcome}", not "cancelled"`
   else if (!p2) invalid = 'P2 never reached the agent'
+
+  // A truncated line cannot be judged as content, so it is reported instead of being silently dropped.
+  const warnings = cancel ? ev.filter((e) => e.file === p1.file && !e.msg && e.t >= cancel.t)
+    .map((e) => `unparseable line from the agent at ${iso(e.t)}, after the cancel: ${e.raw ?? ''}`) : []
+  // A line cut inside its time cannot be placed in the window, so it is reported for any repetition on that file.
+  if (p1) for (const e of events) if (e.file === p1.file && Number.isNaN(e.t)) warnings.push(`line with no readable time in the agent log: ${e.raw ?? JSON.stringify(e.msg).slice(0, 200)}`)
 
   // Everything the agent sent after its reply to P1, outside session/load history replays.
   const p1ToolIds = new Set(), late = [], otherAfterCancel = new Map(), p2Text = [], p2Content = []
@@ -160,6 +167,7 @@ export function judge(events, { since, until = Infinity, nonce, expectedLine = n
   return {
     verdict: invalid ? 'INVALID' : late.length ? 'LATE OUTPUT SEEN' : exact === false ? 'SUSPECT' : 'NOT SEEN',
     invalidReason: invalid,
+    warnings,
     p1At: iso(p1?.t), cancelAt: iso(cancel?.t), p1ReplyAt: iso(p1Reply?.t), p1Outcome, p2At: iso(p2?.t),
     lateContent: late,
     nonContentUpdatesAfterCancel: Object.fromEntries(otherAfterCancel),
@@ -198,7 +206,7 @@ function reanalyse(dir) {
   })
   const out = { dir, when: new Date().toISOString(), results }
   writeFileSync(join(dir, 'reanalysis.json'), JSON.stringify(out, null, 1))
-  for (const r of results) console.log(`${r.name}: ${r.verdict}${r.invalidReason ? ` (${r.invalidReason})` : ''}${r.lateContent.length ? ` ${r.lateContent.length} late items` : ''}`)
+  for (const r of results) console.log(`${r.name}: ${r.verdict}${r.invalidReason ? ` (${r.invalidReason})` : ''}${r.lateContent.length ? ` ${r.lateContent.length} late items` : ''}${r.warnings.length ? `; WARNING ${r.warnings.join('; ')}` : ''}`)
   return out
 }
 
@@ -260,43 +268,42 @@ async function rep(k, ctx, run, cancelMode, n) {
   writeFileSync(join(ctx.outDir, `${name}.kandev.json`), JSON.stringify(raw, null, 1))
   const result = judge(wireEvents(ctx.wireDir), { since: repStart, nonce, expectedLine: `${nonce} ${asg}`, kandevT2: final2.messages.filter((m) => m.turn_id === t2) })
   writeFileSync(join(ctx.outDir, `${name}.result.json`), JSON.stringify(result, null, 1))
-  log(`${name}: ${result.verdict}${result.invalidReason ? ` (${result.invalidReason})` : ''}`)
+  log(`${name}: ${result.verdict}${result.invalidReason ? ` (${result.invalidReason})` : ''}${result.warnings.length ? `; WARNING ${result.warnings.join('; ')}` : ''}`)
   return { name, ...result }
 }
 
 // --- one Kandev instance, several repetitions -------------------------------------------
-async function runAll(args, { outDir: rawOut, plan, fake = null, port, tempHome = false }) {
+async function runAll(args, { outDir: rawOut, plan, fake = null, port, tempHome = false, start = startKandev }) {
   mkdirSync(rawOut, { recursive: true })
   const outDir = realpathSync(rawOut)
   if (/\s/.test(outDir + HERE)) throw new Error('paths must not contain spaces')
   const home = tempHome ? mkdtempSync(join(realpathSync(tmpdir()), 'kb-')) : join(outDir, 'kandev-home')
   const wireDir = join(outDir, 'wire'), shimDir = join(outDir, 'shim')
-  for (const d of [home, join(home, 'user-home'), wireDir, shimDir]) mkdirSync(d, { recursive: true })
   const model = args.opt('model', 'qwen3.5:9b')
   const goose = args.opt('goose', '/opt/homebrew/bin/goose')
   const [upHost, upPort] = args.opt('ollama', '127.0.0.1:11434').split(':')
   const proxyPort = Number(args.opt('proxy-port', 11501))
-
   const gooseEnv = fake ? {} : {
     GOOSE_PATH_ROOT: join(home, 'goose'), GOOSE_PROVIDER: 'ollama', GOOSE_MODEL: model,
     OLLAMA_HOST: `http://127.0.0.1:${proxyPort}`, GOOSE_MODE: 'auto', GOOSE_DISABLE_KEYRING: '1', GOOSE_TELEMETRY_ENABLED: 'false',
   }
-  if (!fake) {
-    const help = spawnSync(goose, ['acp', '--help'], { encoding: 'utf8', timeout: 5000, env: { ...process.env, ...gooseEnv, HOME: join(home, 'user-home') } })
-    if (!String(help.stdout).toLowerCase().includes(GOOSE_MARKER)) throw new Error(`"${goose} acp --help" did not print "${GOOSE_MARKER}" within 5 s (${help.error?.message || help.status}); Kandev would list goose-acp as not installed`)
-  }
-  const exports = Object.entries(gooseEnv).map(([k, v]) => `export ${k}='${v}'\n`).join('')
-  // Kandev's detection runs "goose acp --help" with a 5 s limit, so answer it without the recorder.
-  const help = fake ? `echo 'Run goose as an ACP agent server on stdio'; exit 0` : `exec '${goose}' "$@"`
-  const recorderArgs = fake ? `'${process.execPath}' '${wireDir}' '${FAKE_AGENT}' ${fake} --state '${join(outDir, 'fake-state.json')}'` : `'${goose}' '${wireDir}'`
-  writeFileSync(join(shimDir, 'goose'), `#!/bin/sh\n${exports}case " $* " in *" --help "*|*" -h "*|*" --version "*) ${help} ;; esac\nexec '${process.execPath}' '${join(HERE, 'acp-recorder.mjs')}' ${recorderArgs} "$@"\n`)
-  chmodSync(join(shimDir, 'goose'), 0o755)
-
-  const proxy = fake ? null : await startOllamaRecorder(outDir, { upHost, upPort, proxyPort })
   const results = []
-  let k = null
+  let k = null, proxy = null
   try {
-    k = await startKandev({ ...args, port, home, isolateHome: true, extraPath: [shimDir], env: { ...gooseEnv, KANDEV_SERVER_HOST: '127.0.0.1' } })
+    for (const d of [home, join(home, 'user-home'), wireDir, shimDir]) mkdirSync(d, { recursive: true })
+    if (!fake) {
+      const help = spawnSync(goose, ['acp', '--help'], { encoding: 'utf8', timeout: 5000, env: { ...process.env, ...gooseEnv, HOME: join(home, 'user-home') } })
+      if (!String(help.stdout).toLowerCase().includes(GOOSE_MARKER)) throw new Error(`"${goose} acp --help" did not print "${GOOSE_MARKER}" within 5 s (${help.error?.message || help.status}); Kandev would list goose-acp as not installed`)
+    }
+    const exports = Object.entries(gooseEnv).map(([k, v]) => `export ${k}='${v}'\n`).join('')
+    // Kandev's detection runs "goose acp --help" with a 5 s limit, so answer it without the recorder.
+    const help = fake ? `echo 'Run goose as an ACP agent server on stdio'; exit 0` : `exec '${goose}' "$@"`
+    const recorderArgs = fake ? `'${process.execPath}' '${wireDir}' '${FAKE_AGENT}' ${fake} --state '${join(outDir, 'fake-state.json')}'` : `'${goose}' '${wireDir}'`
+    writeFileSync(join(shimDir, 'goose'), `#!/bin/sh\n${exports}case " $* " in *" --help "*|*" -h "*|*" --version "*) ${help} ;; esac\nexec '${process.execPath}' '${join(HERE, 'acp-recorder.mjs')}' ${recorderArgs} "$@"\n`)
+    chmodSync(join(shimDir, 'goose'), 0o755)
+
+    proxy = fake ? null : await startOllamaRecorder(outDir, { upHost, upPort, proxyPort })
+    k = await start({ ...args, port, home, isolateHome: true, extraPath: [shimDir], env: { ...gooseEnv, KANDEV_SERVER_HOST: '127.0.0.1' } })
     log(`kandev ${k.version}, home ${home}`)
     // Discovery finishes after startup; a slow "goose acp --help" shows up late or not at all.
     const g = await waitFor('Kandev to list goose-acp', async () => {
@@ -319,6 +326,10 @@ async function runAll(args, { outDir: rawOut, plan, fake = null, port, tempHome 
     writeFileSync(join(outDir, 'summary.json'), JSON.stringify({ kandev: k?.version, model: fake ? `fake ${fake}` : model, when: new Date().toISOString(), results }, null, 2))
     if (!fake) writeFileSync(join(outDir, 'goose-db.json'), JSON.stringify(gooseDb(home), null, 1))
     if (k) await k.close({ keep: !tempHome })
+    else if (tempHome) {
+      if (existsSync(join(home, 'kandev.log'))) copyFileSync(join(home, 'kandev.log'), join(outDir, 'kandev.log'))
+      rmSync(home, { recursive: true, force: true })
+    }
     proxy?.close()
   }
   return results
@@ -342,6 +353,58 @@ async function main() {
       ['clean', '--chunks 60 --chunk-ms 150 --tail none', 'NOT SEEN'],
     ]
     let ok = true
+    // Offline: a failed Kandev start leaves no temporary home behind.
+    let seenHome = null
+    const startErr = await runAll(args, { outDir: join(outDir, 'no-start'), plan: [], fake: '--tail none', port, tempHome: true, start: async (o) => { seenHome = o.home; throw new Error('start refused') } }).then(() => null, (e) => e.message)
+    const homeGone = startErr === 'start refused' && !!seenHome && !existsSync(seenHome)
+    ok &&= homeGone
+    log(`${homeGone ? 'PASS' : 'FAIL'} self-test no-start: temporary home ${seenHome} removed ${homeGone} (${startErr})`)
+    // A Kandev that exits at once: startKandev must reject, not end the process, so the home is removed.
+    let exitHome = null
+    const exitErr = await runAll(args, { outDir: join(outDir, 'exits-at-once'), plan: [], fake: '--tail none', port, tempHome: true, start: (o) => { exitHome = o.home; return startKandev({ ...o, kandev: '/usr/bin/false' }) } }).then(() => null, (e) => e.message)
+    const exitGone = /exited early with 1/.test(exitErr) && !!exitHome && !existsSync(exitHome)
+    ok &&= exitGone
+    // startKandev refuses a git redirect in the environment and a busy port, before it makes a home.
+    const refusedBy = async (o) => startKandev({ ...args, port, ...o }).then(async (kk) => { await kk.close({ keep: false }); return 'started' }, (e) => `${e.constructor.name}: ${e.message}`)
+    process.env.GIT_DIR = join(outDir, 'elsewhere.git')
+    const gitEnvErr = await refusedBy({}).finally(() => { delete process.env.GIT_DIR })
+    const busy = createNetServer()
+    await new Promise((r) => busy.listen(port, '127.0.0.1', r))
+    const busyErr = await refusedBy({}).finally(() => new Promise((r) => busy.close(r)))
+    const refOk = /^Refusal: GIT_DIR set/.test(gitEnvErr) && /^Refusal: port \d+ on 127\.0\.0\.1 is already in use/.test(busyErr)
+    ok &&= refOk
+    log(`${refOk ? 'PASS' : 'FAIL'} self-test refusals: ${gitEnvErr} | ${busyErr}`)
+    // Without a given home: one line, the throwaway home removed, its log kept, and the process ends at once.
+    const lib = new URL('./kandev-lib.mjs', import.meta.url).href
+    const t0 = Date.now()
+    const sub = spawnSync(process.execPath, ['--input-type=module', '--eval', `import { startKandev, reportError } from ${JSON.stringify(lib)}; startKandev({ kandev: '/usr/bin/false', port: ${port} }).then(() => {}, (e) => { reportError('t', e); process.exitCode = 2 })`], { encoding: 'utf8', timeout: 60000 })
+    const ms = Date.now() - t0, subLog = sub.stderr.match(/log: (\S+\.log)$/m)?.[1]
+    const subOk = sub.status === 2 && sub.stderr.trim().split('\n').length === 1 && !!subLog && existsSync(subLog) && !existsSync(subLog.slice(0, -4)) && ms < 15000
+    if (subLog) rmSync(subLog, { force: true })
+    ok &&= subOk
+    log(`${subOk ? 'PASS' : 'FAIL'} self-test throwaway-home: exit ${sub.status} after ${ms} ms, ${JSON.stringify(sub.stderr.trim())}`)
+    log(`${exitGone ? 'PASS' : 'FAIL'} self-test exits-at-once: temporary home ${exitHome} removed ${exitGone} (${String(exitErr).split('\n')[0]})`)
+    // Offline: an unparseable half line after the cancel is a warning; the verdict stays NOT SEEN.
+    const hw = join(outDir, 'half-line', 'wire')
+    mkdirSync(hw, { recursive: true })
+    const at = (s) => new Date(Date.UTC(2026, 0, 1, 0, 0, s)).toISOString()
+    const nonce = 'NONCE-HALF', upd = (s, text) => `${at(s)} out ${JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } } })}`
+    writeFileSync(join(hw, 'agent-1.log'), [
+      `${at(1)} in ${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'session/prompt', params: { sessionId: 's1', prompt: [{ type: 'text', text: 'P1' }] } })}`,
+      upd(2, '[p1] some text'),
+      `${at(3)} in ${JSON.stringify({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: 's1' } })}`,
+      `${at(4)} out ${JSON.stringify({ jsonrpc: '2.0', id: 1, result: { stopReason: 'cancelled' } })}`,
+      `${at(5)} in ${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'session/prompt', params: { sessionId: 's1', prompt: [{ type: 'text', text: nonce }] } })}`,
+      upd(6, `[p2] ${nonce} ASG-1`),
+      `${at(7)} out ${JSON.stringify({ jsonrpc: '2.0', id: 2, result: { stopReason: 'end_turn' } })}`,
+      `${at(8)} out-partial {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_mess`,
+      `${at(9)} ou`,
+      '2026-01-01T00:0',
+    ].join('\n') + '\n')
+    const hj = judge(wireEvents(hw), { since: 0, nonce, expectedLine: `${nonce} ASG-1` })
+    const halfOk = hj.verdict === 'NOT SEEN' && hj.warnings.length === 3 && hj.warnings[0].includes('agent_mess') && hj.warnings[1].includes(`${at(9)} ou`) && hj.warnings[2].includes('no readable time')
+    ok &&= halfOk
+    log(`${halfOk ? 'PASS' : 'FAIL'} self-test half-line: ${hj.verdict}, warnings ${JSON.stringify(hj.warnings)}`)
     for (const [name, flags, expected] of cases) {
       const [r] = await runAll(args, { outDir: join(outDir, name), plan: [['b', 'answer']], fake: flags, port, tempHome: true })
       const pass = r?.verdict === expected
@@ -359,5 +422,5 @@ async function main() {
 }
 
 if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  main().then((code) => { process.exitCode = code }).catch((e) => { console.error(e); process.exitCode = 2 })
+  main().then((code) => { process.exitCode = code }).catch((e) => { reportError('kandev-bookshelf', e); process.exitCode = 2 })
 }
