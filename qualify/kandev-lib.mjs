@@ -218,7 +218,8 @@ export async function startKandev({ kandev, port, home: reuse = null, extraPath 
     return new Promise((resolve, reject) => {
       pending.set(id, { resolve, reject, action })
       ws.send(JSON.stringify({ id, type: 'request', action, payload }))
-      setTimeout(() => { if (pending.delete(id)) reject(new Error(`${action}: timed out`)) }, 30000)
+      // Unref'd: an answered call's timer must not keep the runner alive for 30 s.
+      setTimeout(() => { if (pending.delete(id)) reject(new Error(`${action}: timed out`)) }, 30000).unref()
     })
   }
 
@@ -258,6 +259,7 @@ export async function startKandev({ kandev, port, home: reuse = null, extraPath 
     async close({ keep }) {
       stop()
       ws.close()
+      if (!WIN) await waitFor('kandev to stop', () => !groupAlive(), { timeout: 2000, every: 100 }).catch(() => stop('SIGKILL'))
       if (keep) return log(`kept ${home}`)
       await sleep(1000) // let Windows release the killed processes' file handles
       try { rmSync(home, { recursive: true, force: true }) } catch (e) { log(`could not remove ${home}: ${e.message}`) }
