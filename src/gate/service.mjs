@@ -443,7 +443,7 @@ const stopIfSame = (d, notStopped) => {
 }
 
 // A worker with its signed file and descendant watch. cancel() ends the turn and stops what the turn started, keeping the worker; stop() ends both.
-export function startWorker(ctx, { agent, cwd = ctx.repo, assignment = null, killGraceMs, cancelGraceMs } = {}) {
+export function startWorker(ctx, { agent, cwd = ctx.repo, assignment = null, killGraceMs, cancelGraceMs, resume = null, onSession } = {}) {
   let pidFile = null
   let watch = null
   let w = null
@@ -469,12 +469,17 @@ export function startWorker(ctx, { agent, cwd = ctx.repo, assignment = null, kil
   const onTurn = () => { watch?.check(); baseline = new Set((w?.descendants ?? []).map(born)); turnAt = Date.now() }
   const afterCancel = () => {
     watch?.check()
-    const stopped = (w?.descendants ?? []).filter((d) => !baseline.has(born(d)) && stopIfSame(d, notStopped)).map((d) => d.pid)
-    return { stopped, ...escaped(turnAt), ...(notStopped.length ? { notStopped: notStopped.splice(0) } : {}) }
+    const stopped = (w?.descendants ?? []).filter((d) => !baseline.has(born(d)) && stopIfSame(d, notStopped))
+    // A harness may need what it ran in its own group (Codex's code-mode host); restarting and resuming is the safe default.
+    const ownGroup = stopped.filter((d) => d.group === w.pid).map((d) => d.pid)
+    const restart = ownGroup.length ? { restart: `the cancel stopped processes in the worker's own group (${ownGroup.join(', ')})` } : {}
+    return { stopped: stopped.map((d) => d.pid), ...restart, ...escaped(turnAt), ...(notStopped.length ? { notStopped: notStopped.splice(0) } : {}) }
   }
-  worker = openWorker({ command: agent, cwd, killGraceMs, onSpawn, beforeStop: () => watch?.check(), onTurn, afterCancel })
+  worker = openWorker({ command: agent, cwd, killGraceMs, onSpawn, beforeStop: () => watch?.check(), onTurn, afterCancel, resume, onSession })
   return {
     pid: worker.pid,
+    reusable: () => worker.reusable(),
+    dropped: () => worker.dropped(),
     prompt: (text, opts = {}) => worker.prompt(text, { cancelGraceMs, ...opts }),
     cancel: (opts = {}) => worker.cancel({ graceMs: cancelGraceMs, ...opts }),
     async stop() {
@@ -488,14 +493,61 @@ export function startWorker(ctx, { agent, cwd = ctx.repo, assignment = null, kil
   }
 }
 
+// --- named workers: one ACP session per ticket and role, or per role for those that span tickets ---
+export const PERSISTENT_ROLES = Object.freeze(['ORCHESTRATOR', 'ARCHITECT'])
+const STATE_DIRS = ['HOME', 'USERPROFILE', 'CODEX_HOME', 'CLAUDE_CONFIG_DIR', 'GOOSE_PATH_ROOT', 'XDG_DATA_HOME'] // where harnesses keep their sessions
+
+const sessionRecords = (records, role) => records.filter((r) => r.kind === 'action' && r.action === 'session' && r.ok === true && r.role === role && typeof r.sessionId === 'string')
+
+// Only the anchored part of each log counts; a log that fails its checks is skipped and reported.
+function persistentSessions(ctx, role) {
+  const dir = dirname(logPath(ctx.repo, ctx.ticket))
+  const found = []
+  const skipped = []
+  for (const name of existsSync(dir) ? readdirSync(dir).filter((n) => n.endsWith('.jsonl')) : []) {
+    const ticket = name.slice(0, -'.jsonl'.length)
+    try {
+      const records = readLog(join(dir, name))
+      const unanchored = checkAnchor(records, readAnchor(ctx.repo, ctx.bdArgs ?? [], ticket), join(dir, name))
+      found.push(...sessionRecords(records.slice(0, records.length - unanchored), role))
+    } catch (e) { skipped.push({ ticket, reason: e.message }) }
+  }
+  return { found: found.sort((x, y) => x.at.localeCompare(y.at)), skipped }
+}
+
+// The session to resume: only one opened with the same harness command, cwd and state folders, else a new one.
+export function namedSession(ctx, role, { agent, cwd = ctx.repo, env = process.env }, records = anchoredRecords(load(ctx))) {
+  const scope = PERSISTENT_ROLES.includes(role) ? 'role' : 'ticket'
+  const binding = { harness: agent, cwd, home: Object.fromEntries(STATE_DIRS.filter((k) => env[k]).map((k) => [k, env[k]])) }
+  const { found, skipped } = scope === 'role' ? persistentSessions(ctx, role) : { found: sessionRecords(records, role), skipped: [] }
+  for (const sk of skipped) console.error(`afox gate: skipped the log of ${sk.ticket} while looking for the ${role} session: ${sk.reason}`)
+  const last = found.at(-1)
+  const same = last && JSON.stringify([last.harness, last.cwd, last.home]) === JSON.stringify([binding.harness, binding.cwd, binding.home])
+  return { scope, binding, resume: same ? { sessionId: last.sessionId } : null }
+}
+
+// A line after the anchored head may be forged, so it never picks a session or a nonce.
+const anchoredRecords = ({ records, unanchored }) => records.slice(0, records.length - unanchored)
+
+// In the ticket's hash-chained log, before the first prompt, so a restarted afox can resume the session.
+export function logSession(ctx, role, named, info, extra = {}) {
+  const failed = info.resumeFailed ? { resumeFailed: info.resumeFailed, previous: info.previous } : {}
+  withLog(ctx, ({ append }) => append({ kind: 'action', action: 'session', ok: true, role, scope: named.scope, sessionId: info.sessionId, method: info.method, ...named.binding, ...extra, ...failed }))
+}
+
+// A cancelled, rejected or interrupted delivery: the next one gets a new nonce.
+const deliveredBefore = (records, id) => records.some((r) => (r.kind === 'action' && ['session', 'dispatch'].includes(r.action) && r.assignment === id) || (r.kind === 'event' && r.event.type === 'report' && r.event.delivery === id))
+
 // Only a lost worker, or one whose replies were rejected rejectLimit times or whose turns were cancelled cancelLimit times, gets a successor (and counts toward the retry limit).
 export async function dispatch({ repo, ticket, bdArgs = [], agent, timeoutMs, killGraceMs, cancelGraceMs, signal }) {
   const ctx = { repo, ticket, bdArgs }
   const { stopped: leftovers, refused, notStopped } = reap(ctx)
   const reaped = { leftovers, ...(refused.length ? { refusedWorkerFiles: refused } : {}) }
   const notStoppedOut = () => (notStopped.length ? { notStopped } : {})
-  let { records, state } = load(ctx)
-  if (lastClose(records)?.intent === true) { withLog(ctx, () => {}); ({ records, state } = load(ctx)) } // re-opens a gate an interrupted close resolved
+  let loaded = load(ctx)
+  if (lastClose(loaded.records)?.intent === true) { withLog(ctx, () => {}); loaded = load(ctx) } // re-opens a gate an interrupted close resolved
+  const { records, state } = loaded
+  const anchored = anchoredRecords(loaded)
   const need = needs(state)
   if (!need) return { outcome: 'closed', decision: state.decision, ...reaped, ...notStoppedOut() }
   if (need.blocked) return { outcome: 'blocked', reason: need.blocked, ...reaped, ...notStoppedOut() }
@@ -505,6 +557,12 @@ export async function dispatch({ repo, ticket, bdArgs = [], agent, timeoutMs, ki
   let a
   if (waiting && !spent) {
     a = state.assignments[waiting]
+    if (deliveredBefore(anchored, waiting)) {
+      const r = record(ctx, { type: 'redeliver', assignmentId: waiting, nonce: token('NONCE') })
+      if (!r.ok) return { outcome: 'rejected', reason: r.reason, ...reaped, ...notStoppedOut() }
+      s = r.state
+      a = r.assignment
+    }
   } else {
     const assignmentId = token('ASG')
     const nonce = token('NONCE')
@@ -516,14 +574,21 @@ export async function dispatch({ repo, ticket, bdArgs = [], agent, timeoutMs, ki
     s = r.state
     a = r.assignment
   }
-  const worker = startWorker(ctx, { agent, assignment: a.id, killGraceMs, cancelGraceMs })
+  // A new owner after a loss also gets a new session: the old one may be what failed (it repeated a rejected reply).
+  const named = namedSession(ctx, a.role, { agent, cwd: repo }, anchored)
+  if (a.supersedes && !anchored.some((r) => r.kind === 'action' && r.action === 'session' && r.assignment === a.id)) named.resume = null
+  let opened = null
+  const onSession = (info) => { opened = info; logSession(ctx, a.role, named, info, { assignment: a.id, pid: worker.pid }) }
+  // One process per assignment; the next one resumes the role's session in a new process, so a cancelled or retired process is never reused.
+  const worker = startWorker(ctx, { agent, assignment: a.id, killGraceMs, cancelGraceMs, resume: named.resume, onSession })
   let reply
   let ended
   try {
     reply = await worker.prompt(brief(s, a), { timeoutMs, signal })
   } finally {
-    ended = await worker.stop() // one assignment per call: no worker outlives it, not even after a cancel
+    ended = await worker.stop()
   }
+  const session = opened ? { session: { id: opened.sessionId, method: opened.method, ...(opened.resumeFailed ? { resumeFailed: opened.resumeFailed } : {}), ...(worker.dropped() ? { droppedChunks: worker.dropped() } : {}) } } : {}
   notStopped.push(...ended.notStopped)
   const escaped = ended.maybeEscaped ? { maybeEscaped: ended.maybeEscaped } : {}
   const { notStopped: cancelLeft = [], ...cancelled } = reply.cancel ?? {}
@@ -531,16 +596,16 @@ export async function dispatch({ repo, ticket, bdArgs = [], agent, timeoutMs, ki
   const cancel = reply.cancel ? { cancel: cancelled } : {}
   if (reply.cancelled) {
     withLog(ctx, ({ append }) => append({ kind: 'action', action: 'dispatch', ok: false, cancelled: true, assignment: a.id, stopReason: reply.cancel?.stopReason ?? null }))
-    return { outcome: 'cancelled', assignment: a.id, ...cancel, ...escaped, ...reaped, ...notStoppedOut() }
+    return { outcome: 'cancelled', assignment: a.id, nonce: a.nonce, ...session, ...cancel, ...escaped, ...reaped, ...notStoppedOut() }
   }
   if (reply.lost) {
     withLog(ctx, ({ append }) => append({ kind: 'action', action: 'dispatch', ok: false, lost: true, assignment: a.id, reason: reply.lost }))
-    return { outcome: 'lost', assignment: a.id, reason: reply.lost, ...cancel, ...escaped, ...reaped, ...notStoppedOut() }
+    return { outcome: 'lost', assignment: a.id, nonce: a.nonce, reason: reply.lost, ...session, ...cancel, ...escaped, ...reaped, ...notStoppedOut() }
   }
   let report = { ...parseReply(reply.text, s), delivery: a.id }
   if (['develop', 'dispose'].includes(a.stage)) report = normalise(repo, report)
   const res = record(ctx, report)
-  return { outcome: res.ok ? 'applied' : 'rejected', assignment: a.id, reason: res.reason, phase: res.state.phase, ...escaped, ...reaped, ...notStoppedOut() }
+  return { outcome: res.ok ? 'applied' : 'rejected', assignment: a.id, nonce: a.nonce, reason: res.reason, phase: res.state.phase, ...session, ...escaped, ...reaped, ...notStoppedOut() }
 }
 
 function closeReason(s) {

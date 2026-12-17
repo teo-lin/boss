@@ -209,6 +209,43 @@ test('after a reassignment, the old owner\'s late result cannot advance the tick
   assert.equal(d.reply(fresh, 'r1', verdict('pass')).ok, true)
 })
 
+test('a redelivery gives the same assignment a new nonce: a reply under an earlier nonce is rejected, and no nonce is used twice', () => {
+  const d = driver()
+  d.handoff('r1')
+  const a = d.assign('TESTER')
+  const first = a.nonce
+  const again = d.ok({ type: 'redeliver', assignmentId: a.id, nonce: 'nonce-again' }).assignment
+  assert.equal(again.id, a.id)
+  assert.equal(again.generation, 1) // not a new owner: no step toward the retry limit
+  assert.deepEqual(again.earlierNonces, [first])
+  assert.match(d.send({ type: 'redeliver', assignmentId: a.id, nonce: first }).reason, /already used/)
+  assert.match(d.send({ type: 'redeliver', assignmentId: a.id, nonce: 'nonce-1' }).reason, /already used/) // another assignment's
+  assert.match(d.reply(a, 'r1', verdict('pass')).reason, /nonce does not match/)
+  assert.equal(d.reply(again, 'r1', verdict('pass')).ok, true)
+  assert.match(d.send({ type: 'redeliver', assignmentId: a.id, nonce: 'nonce-late' }).reason, /answered/)
+})
+
+test('a reply that came back from one delivery cannot answer another open assignment of the same role', () => {
+  const d = driver()
+  d.handoff('r1')
+  d.test('pass')
+  const a = d.assign('REVIEWER')
+  const b = d.assign('REVIEWER', { additional: true })
+  const crossed = d.reply(a, 'r1', { kind: 'findings', findings: [] }, { delivery: b.id })
+  assert.match(crossed.reason, new RegExp(`came back from the delivery of ${b.id}`))
+  assert.equal(d.reply(a, 'r1', { kind: 'findings', findings: [] }, { delivery: a.id }).ok, true)
+})
+
+test('a reassignment starts the new owner without the old owner\'s earlier nonces', () => {
+  const d = driver()
+  d.handoff('r1')
+  const a = d.assign('TESTER')
+  d.ok({ type: 'redeliver', assignmentId: a.id, nonce: 'nonce-again' })
+  const fresh = d.ok({ type: 'reassign', assignmentId: a.id, newAssignmentId: 'asg-new', nonce: 'nonce-new' }).assignment
+  assert.equal(fresh.earlierNonces, undefined)
+  assert.match(d.send({ type: 'redeliver', assignmentId: fresh.id, nonce: 'nonce-again' }).reason, /already used/)
+})
+
 test('retry limit: a stage that loses one owner too many parks the ticket as blocked', () => {
   const d = driver()
   d.handoff('r1')

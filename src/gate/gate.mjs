@@ -153,8 +153,22 @@ const HANDLERS = {
       enter(s, 'blocked')
       return { ok: true, blocked: true }
     }
-    const a = { ...old, id: e.newAssignmentId, requestId: `${old.requestId}#${old.generation + 1}`, nonce: e.nonce, generation: old.generation + 1, status: 'open', supersedes: old.id }
+    const { earlierNonces, ...kept } = old // the new owner's nonces start afresh
+    const a = { ...kept, id: e.newAssignmentId, requestId: `${old.requestId}#${old.generation + 1}`, nonce: e.nonce, generation: old.generation + 1, status: 'open', supersedes: old.id }
     s.assignments[a.id] = a
+    return { ok: true, assignment: a }
+  },
+
+  // { assignmentId, nonce }: the same work again under a new nonce, so a late reply to an earlier delivery no longer matches.
+  redeliver(s, e) {
+    const a = s.assignments[e.assignmentId]
+    if (!a) return reject(s, e, `unknown assignment ${e.assignmentId}`)
+    if (a.status !== 'open') return reject(s, e, `assignment ${a.id} is ${a.status}`)
+    if (!text(e.nonce)) return reject(s, e, 'nonce is required')
+    const used = Object.values(s.assignments).some((b) => b.nonce === e.nonce || b.earlierNonces?.includes(e.nonce))
+    if (used) return reject(s, e, `nonce ${e.nonce} was already used`)
+    a.earlierNonces = [...(a.earlierNonces ?? []), a.nonce]
+    a.nonce = e.nonce
     return { ok: true, assignment: a }
   },
 
@@ -182,6 +196,7 @@ const HANDLERS = {
   report(s, e) {
     const a = s.assignments[e.assignmentId]
     if (!a) return reject(s, e, `unknown assignment ${e.assignmentId}`)
+    if (e.delivery !== undefined && e.delivery !== e.assignmentId) return reject(s, e, `the reply names assignment ${e.assignmentId}, but it came back from the delivery of ${e.delivery}`)
     if (e.ticket !== s.ticket || e.attempt !== s.attempt) return reject(s, e, `the reply names ${e.ticket} attempt ${e.attempt}; this gate holds ${s.ticket} attempt ${s.attempt}`)
     if (e.nonce !== a.nonce) return reject(s, e, `the nonce does not match assignment ${a.id}`)
     if (a.status === 'superseded') return reject(s, e, `assignment ${a.id} was superseded; its result cannot advance the ticket`)
