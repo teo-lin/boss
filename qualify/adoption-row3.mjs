@@ -6,8 +6,8 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, symlinkSync, writeFi
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { needs } from '../gate/gate.mjs'
-import { close, dispatch, load, merge, reopen, start, status } from '../gate/service.mjs'
+import { needs } from '../src/gate/gate.mjs'
+import { close, dispatch, load, merge, reopen, start, status } from '../src/gate/service.mjs'
 import { FAKE_AGENT, initBeads, log, ollamaPs, ollamaSnapshot, onSignals, removeCodexAuthLink, requireFreeMemory, startMemoryGuard, unloadModel, wireIdentity, wireReply, wireUsage, writeAgentShim } from './adoption-lib.mjs'
 import { startOllamaRecorder } from './kandev-bookshelf.mjs'
 

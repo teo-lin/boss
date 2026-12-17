@@ -6,7 +6,7 @@ Market review of multi-harness coding orchestration for afox
 
 Afox's best product hypothesis is narrower: a small local coordinator for teams that want to choose their own harness and account per role, mix local and hosted inference deliberately, and prove that the _current_ revision passed their own Beads/Jira ticket policy. The user can watch or intervene in a native terminal, but the ticket survives closing that terminal. If an existing app can deliver this through configuration or a small extension, use it. If the remaining gap is the ticket policy, build that policy on top of a runtime.
 
-**Scope and evidence.** I searched for direct competitors, installable CLI/MCP plugins, agent workspaces, orchestration runtimes, and provider guidance. I used directories for discovery, then checked upstream repositories and provider documentation. For the closest matches I inspected tagged source, role definitions, adapters, or tests. A tagged adapter shows that implementation shipped in that source release. I inspected the cited tests as source. Live comparative performance and credentialed runs remain unverified. Vendor capability lists describe upstream claims. The earlier afox review contains local Goose and Codex handshake evidence and isolated tmux observations. [Afox review](REVIEW.md) · [Shipped roster](roles.yml) · [Launcher](fleet.sh)
+**Scope and evidence.** I searched for direct competitors, installable CLI/MCP plugins, agent workspaces, orchestration runtimes, and provider guidance. I used directories for discovery, then checked upstream repositories and provider documentation. For the closest matches I inspected tagged source, role definitions, adapters, or tests. A tagged adapter shows that implementation shipped in that source release. I inspected the cited tests as source. Live comparative performance and credentialed runs remain unverified. Vendor capability lists describe upstream claims. The earlier afox review contains local Goose and Codex handshake evidence and isolated tmux observations. [Afox review](REVIEW.md) · [Shipped roster](config/roles.yml) · [Launcher](bin/fleet.sh)
 
 ## The closest substitutes
 
@@ -208,15 +208,15 @@ Build a custom skill rather than install any of these as they are: role and coor
 
 `<repo>`, "Agent Fleet Orchestration multipleXer".
 
-**What it is:** a zsh + tmux launcher (`fleet.sh`, `roles.mjs`, `roles.yml`, `providers.yml`) that starts one pane per role, each pane a full agent session. Goal per the README: implement Epic-level features or whole applications with differentiated roles from different providers. Issue tracking is Beads internally and Jira externally.
+**What it is:** a zsh + tmux launcher (`bin/fleet.sh`, `src/config/roles.mjs`, `config/roles.yml`, `config/providers.yml`) that starts one pane per role, each pane a full agent session. Goal per the README: implement Epic-level features or whole applications with differentiated roles from different providers. Issue tracking is Beads internally and Jira externally.
 
 It looks like your own project, built on a Mac first (the README discusses swapped Cmd/Ctrl, a work-order file uses a Mac path, ticket `afox-2cq` reconciles the Mac's Beads database) and now being ported to Windows without WSL, using MSYS2. By file date the last edits were Sep 21-22. Git history could not be read (git commands against the folder were denied).
 
-### Roles as configured (`roles.yml`)
+### Roles as configured (`config/roles.yml`)
 
 | Role         | provider.model        | Pre-approved tools                              | Brief, summarized                                                                                                         |
 | ------------ | --------------------- | ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| ORCHESTRATOR | `claude.sonnet`       | `mcp__jira`                                     | Owns breakdown, sequencing, delegation, monitoring. Runs `node board.mjs` and shows the ticket list. "Do not write code." |
+| ORCHESTRATOR | `claude.sonnet`       | `mcp__jira`                                     | Owns breakdown, sequencing, delegation, monitoring. Runs `node bin/board.mjs` and shows the ticket list. "Do not write code." |
 | ARCHITECT    | `claude.fable`        | `mcp__serena`, `mcp__jira`                      | Owns design and trade-offs. Does not implement.                                                                           |
 | DEVELOPER    | `claude.opus`         | `mcp__serena`, `mcp__mysql`                     | Owns implementation. Follows the ARCHITECT plan. Never self-approves.                                                     |
 | TESTER       | `devin.swe`           | `mcp__browser`, `mcp__cloudwatch`, `mcp__mysql` | Verifies against the running system. Does not fix; hands back to DEVELOPER.                                               |
@@ -224,7 +224,7 @@ It looks like your own project, built on a Mac first (the README discusses swapp
 
 `tools:` only reaches Claude panes. No other provider defines a tools flag.
 
-### Providers (`providers.yml`)
+### Providers (`config/providers.yml`)
 
 | Provider                   | How the brief arrives              | Wakes up idle | Notes                                                                                      |
 | -------------------------- | ---------------------------------- | ------------- | ------------------------------------------------------------------------------------------ |
@@ -235,7 +235,7 @@ It looks like your own project, built on a Mac first (the README discusses swapp
 | `copilot` (via `opencode`) | `--prompt` (user)                  | No, held      | Model ids depend on the account                                                            |
 | `goose`                    | `--system` (system)                | Yes           | Local, on ollama. `--system` verified 2026-09-18                                           |
 
-Panes whose provider has no system-prompt channel start under `hold.sh`: the provider process does not exist until you press Enter in the pane or run `fleet --release`. `FLEET_HOLD=user`, `all` or `off` picks which panes are held (default `user`).
+Panes whose provider has no system-prompt channel start under `src/fleet/hold.sh`: the provider process does not exist until you press Enter in the pane or run `fleet --release`. `FLEET_HOLD=user`, `all` or `off` picks which panes are held (default `user`).
 
 ### Against the five requirements
 
@@ -243,15 +243,15 @@ Panes whose provider has no system-prompt channel start under `hold.sh`: the pro
 | ------------------ | ------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Pure orchestrator  | Partial (prompt only)                | ORCHESTRATOR is told not to write code and to route work through the chain. The README says permissions are prompt-enforced: `tools:` pre-approves and restricts nothing.                                                                                                                                                                |
 | Model / effort     | Partial                              | Each role takes one `<provider>.<model>` across six providers, validated before any pane starts. Launch commands pass `--model` and have no effort setting. Roles and models are fixed when the fleet starts, so the orchestrator cannot pick a model per task.                                                                          |
-| Close / reactivate | Partial                              | `fleet` tears down and rebuilds the whole window. Held panes wake on Enter or `fleet --release` (the README records this as observed). The README decides that ORCHESTRATOR respawns DEVELOPER, TESTER and REVIEWER per ticket, but `fleet.sh` has no per-role respawn.                                                                  |
+| Close / reactivate | Partial                              | `fleet` tears down and rebuilds the whole window. Held panes wake on Enter or `fleet --release` (the README records this as observed). The README decides that ORCHESTRATOR respawns DEVELOPER, TESTER and REVIEWER per ticket, but `bin/fleet.sh` has no per-role respawn.                                                                  |
 | Communication      | Yes, Claude panes only               | `--name <ROLE>` makes `ListAgents` and `SendMessage` reach peers by role. Observed 2026-09-15 per the README: ORCHESTRATOR messaged DEVELOPER and the message arrived. A message lands at a turn boundary, not mid-generation. Other providers need `tmux send-keys` and `capture-pane`.                                                 |
-| Coordination       | Partial: designed, build unconfirmed | `roles.yml` encodes the sequence (TESTER, then REVIEWER). The README specifies a merge gate: test, review, DEVELOPER triages each finding, retest, and after three failed cycles the fourth goes to ARCHITECT. Its build tickets (`afox-99q`, `afox-2fc`) are not in this repo's Beads export, so I cannot tell whether the gate exists. |
+| Coordination       | Partial: designed, build unconfirmed | `config/roles.yml` encodes the sequence (TESTER, then REVIEWER). The README specifies a merge gate: test, review, DEVELOPER triages each finding, retest, and after three failed cycles the fourth goes to ARCHITECT. Its build tickets (`afox-99q`, `afox-2fc`) are not in this repo's Beads export, so I cannot tell whether the gate exists. |
 
 ### Other capabilities
 
-- **Cost tracking:** `cost.mjs` reads each provider's own session logs (a provider that writes no token counts shows as unmeasured, not zero). Pane borders show spend. `FLEET_BUDGET_USD` warns at 80% and stops the pane's agent at 100%. `prices.yml` has Claude rates only. Not run by me.
-- **Dry run:** `FLEET_DRY_RUN=1 ./fleet.sh` prints each pane's composed command and spawns nothing. It proves the command, not the behavior.
-- **Profiles:** `FLEET_ROLES=<file>` picks a roles file. `roles.local.yml` puts all five roles on goose with ollama `qwen3:8b` (zero spend). It was sized for an RTX 5070 Laptop with 8 GB VRAM, which matches this laptop.
+- **Cost tracking:** `src/cost/cost.mjs` reads each provider's own session logs (a provider that writes no token counts shows as unmeasured, not zero). Pane borders show spend. `FLEET_BUDGET_USD` warns at 80% and stops the pane's agent at 100%. `config/prices.yml` has Claude rates only. Not run by me.
+- **Dry run:** `FLEET_DRY_RUN=1 ./bin/fleet.sh` prints each pane's composed command and spawns nothing. It proves the command, not the behavior.
+- **Profiles:** `FLEET_ROLES=<file>` picks a roles file. `config/roles.local.yml` puts all five roles on goose with ollama `qwen3:8b` (zero spend). It was sized for an RTX 5070 Laptop with 8 GB VRAM, which matches this laptop.
 - **Active listening:** the README records a run where DEVELOPER took a peer's mid-task message, replied, declined to cancel its running task, then finished it. Its conclusion: no build needed for Claude panes; the limits are the turn boundary and Claude-only reach.
 - **Rules written into the repo:** "Do not run `fleet` unprompted" (it spawns N billable sessions), and "Nothing here is proven by reading it": a claim is real only after it is observed.
 - **Skills in `.agents/skills`:** `fleet` (status, spawn, msg, kill, doctor), `role` (add, edit, remove, review roles), `beads`.
@@ -259,10 +259,10 @@ Panes whose provider has no system-prompt channel start under `hold.sh`: the pro
 ### Inconsistencies in the repo
 
 - The README's comparison row says agent-to-agent comms are unverified; later sections say "Met 2026-09-15".
-- The README says cost monitoring is "Not met" (spec 9), but `fleet.sh` and `cost.mjs` implement `--cost` and the budget stop.
+- The README says cost monitoring is "Not met" (spec 9), but `bin/fleet.sh` and `src/cost/cost.mjs` implement `--cost` and the budget stop.
 - `.agents/skills/fleet/SKILL.md` says peer messaging "is unverified (see README)".
-- The README's example table and `roles.yml` disagree on models: README has ORCHESTRATOR on Opus, DEVELOPER on Sonnet and REVIEWER on `codex.gpt-5.6-sol`; `roles.yml` has Sonnet, Opus and `gpt-5.6-terra`. `roles.yml` is what runs.
-- `providers.yml` marks goose `--system` verified, but ticket `afox-m1z` ("goose --system is a real system-prompt channel") is still open.
+- The README's example table and `config/roles.yml` disagree on models: README has ORCHESTRATOR on Opus, DEVELOPER on Sonnet and REVIEWER on `codex.gpt-5.6-sol`; `config/roles.yml` has Sonnet, Opus and `gpt-5.6-terra`. `config/roles.yml` is what runs.
+- `config/providers.yml` marks goose `--system` verified, but ticket `afox-m1z` ("goose --system is a real system-prompt channel") is still open.
 - Ticket ids named in the README and the work-order prompt (`afox-99q`, `afox-2fc`, `afox-3u9.x`) have zero hits in `.beads/issues.jsonl`.
 
 ### Beads tickets in this repo (18: 9 closed, 7 open, 2 in progress)
@@ -274,19 +274,19 @@ Panes whose provider has no system-prompt channel start under `hold.sh`: the pro
 | `afox-uvj` | open        | P0       | Windows 11 prerequisites for afox                         |
 | `afox-2cq` | open        | P1       | Reconcile the Mac's Beads database into the repo          |
 | `afox-bke` | open        | P2       | Repository structure: modules and domain boundaries       |
-| `afox-e91` | open        | P2       | Concurrent `fleet.sh` runs corrupt the window             |
+| `afox-e91` | open        | P2       | Concurrent `bin/fleet.sh` runs corrupt the window             |
 | `afox-pqw` | open        | P2       | Types for afox config: zod schemas over JSON              |
 | `afox-m1z` | open        | P3       | goose `--system` is a real system-prompt channel          |
 | `afox-wbv` | open        | P3       | tmux pane borders are indistinguishable from pane content |
 
-The nine closed tickets are mostly Windows fixes (CRLF checkout, path form, doubled drive letter, `uuidgen` replaced by node), `.env` overriding caller-set `FLEET_` variables, a silent `fleet.sh` abort, Beads on Windows, and the local test profile.
+The nine closed tickets are mostly Windows fixes (CRLF checkout, path form, doubled drive letter, `uuidgen` replaced by node), `.env` overriding caller-set `FLEET_` variables, a silent `bin/fleet.sh` abort, Beads on Windows, and the local test profile.
 
 ### State on this machine
 
 - MSYS2 is at `<msys2>` with `tmux.exe` and `zsh.exe`. tmux is not on the Git Bash PATH (it lives inside MSYS2). WSL is not installed.
 - The launcher files `fleet`, `fleet.cmd` and `fleet-launch.sh` are in `~/.local/bin` (PATH not checked).
-- `.env` has a `FLEET_ROLES` line; I did not print the file. `setup/windows.sh` sets it to `roles.local.yml` (zero spend) when absent, so a bare `fleet` is probably free. Confirm with `FLEET_DRY_RUN=1` before running.
-- Provider CLIs on the Git Bash PATH: `claude`, `codex`, `goose`, `bd`, `node` yes; `devin`, `gemini`, `opencode` no. `roles.yml` needs `devin` for TESTER, so `fleet.sh` should stop before spawning anything. The local profile needs only goose.
+- `.env` has a `FLEET_ROLES` line; I did not print the file. `setup/windows.sh` sets it to `config/roles.local.yml` (zero spend) when absent, so a bare `fleet` is probably free. Confirm with `FLEET_DRY_RUN=1` before running.
+- Provider CLIs on the Git Bash PATH: `claude`, `codex`, `goose`, `bd`, `node` yes; `devin`, `gemini`, `opencode` no. `config/roles.yml` needs `devin` for TESTER, so `bin/fleet.sh` should stop before spawning anything. The local profile needs only goose.
 - Ollama has `qwen3:8b` pulled (5.2 GB). **My `ollama list` check started the Ollama app**, and `ollama app.exe` and `ollama.exe` were running afterwards. Quit it from the tray if you do not want it.
 - Never run `fleet` here without asking: each pane is a full agent session (about 5x the tokens), and `codex`, `devin` and `gemini` panes start held.
 
@@ -356,7 +356,7 @@ Treat the skill and afox as two layers, not rivals. The skill delegates inside o
 
 - **Past sessions:** searched the messages you typed across the transcripts under `~/.claude/projects` by keyword. 62 transcript files contain the word "orchestrat" somewhere, mostly in tool output. The 2026-11-28 session was read in full. The others were only skimmed at their opening messages and titles.
 - **devsforge:** fetched through the GitHub API and raw file URLs, plus a tarball (commit `a4cbcf2`) extracted into its own scratch folder. Nothing was installed or executed.
-- **afox:** read-only commands only. I did not run `fleet`, `fleet.sh` or a dry run. Git commands against the folder were denied, so there is no history. `.env` was never printed.
+- **afox:** read-only commands only. I did not run `fleet`, `bin/fleet.sh` or a dry run. Git commands against the folder were denied, so there is no history. `.env` was never printed.
 - **Not re-verified today:** the section 3 ratings, which come from the 2026-11-28 session.
 - **Side effect:** `ollama list` started the Ollama app on this machine (see section 5).
 - **Not checked:** whether `claude-opus-4-5-20251101` still resolves, whether `Task` still works as a tool alias, and whether the hook behavior described in section 4 matches a real run.
@@ -367,7 +367,7 @@ Treat the skill and afox as two layers, not rivals. The skill delegates inside o
 | ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | Past session transcripts | Local Claude Code transcripts, `~/.claude/projects/<project>/<session>.jsonl` (not in this repo)                                                        |
 | devsforge repo          | `https://github.com/devsforge/orchestrator` (snapshot read: commit `a4cbcf2`)                                                                          |
-| afox                    | `<repo>` (`README.md`, `roles.yml`, `roles.local.yml`, `providers.yml`, `fleet.sh`, `cost.mjs`, `prices.yml`, `hold.sh`, `setup/windows.sh`, `.agents/skills/`) |
+| afox                    | `<repo>` (`README.md`, `config/roles.yml`, `config/roles.local.yml`, `config/providers.yml`, `bin/fleet.sh`, `src/cost/cost.mjs`, `config/prices.yml`, `src/fleet/hold.sh`, `setup/windows.sh`, `.agents/skills/`) |
 
 Marketplace sources from the 2026-11-28 session:
 
@@ -457,11 +457,11 @@ Ending a session means running `tmux kill-window` on the whole fleet, by hand.
 | **End one session**       | tmux can destroy a pane or window. Rebuilding the fleet destroys the old window. There is no graceful end tied to a worker ID, final result, retained history policy, or cleanup acknowledgement.                                                                                   | A local pane disappeared. Remote operations or detached children need separate accounting.                                                                 | ACP `session/close` and `session/delete`. `codex archive` and `codex delete`. `goose session remove`.                                                                                                                                                                                           |
 | **Status**                | The fleet skill inspects tmux panes. `--cost` combines the held flag with usage information.                                                                                                                                                                                        | Useful operator diagnostics. They cannot reliably distinguish working, waiting for approval, waiting for input, finished, disconnected, and unknown.       | ACP: `session/prompt` returns a stop reason (`end_turn`, `max_tokens`, `refusal`, `cancelled` and others). Tool calls stream as `session/update` events with a status. Permission requests arrive as `session/request_permission`. Without ACP, CAO and Tutti infer state from terminal output. |
 
-The distinction already matters in practice. In an isolated tmux test, a held reviewer echoed the first assignment on screen and then started the dummy provider. The wrapper had consumed the assignment, and only the next message reached the provider. A transcript screenshot, or a successful `send-keys` return, would have given the wrong verdict on the first message. [Launcher](fleet.sh) · [Hold wrapper](hold.sh) · [Operator commands](.agents/skills/fleet/SKILL.md) · [Recorded peer experiment](README.md#active-listening--finding)
+The distinction already matters in practice. In an isolated tmux test, a held reviewer echoed the first assignment on screen and then started the dummy provider. The wrapper had consumed the assignment, and only the next message reached the provider. A transcript screenshot, or a successful `send-keys` return, would have given the wrong verdict on the first message. [Launcher](bin/fleet.sh) · [Hold wrapper](src/fleet/hold.sh) · [Operator commands](.agents/skills/fleet/SKILL.md) · [Recorded peer experiment](README.md#active-listening--finding)
 
 **Does the one operation that exists, spawning, still work?**
 
-- **The only evidence is hand observation from August and September, on a Mac.** `providers.yml` last changed on 2026-09-18, 78 days and many CLI releases ago.
+- **The only evidence is hand observation from August and September, on a Mac.** `config/providers.yml` last changed on 2026-09-18, 78 days and many CLI releases ago.
 - **On this Windows machine the shipped fleet cannot start.** TESTER needs devin, which isn't installed, and the preflight refuses to spawn anything when any one binary is missing. Only the all-goose profile, or a profile using just Claude and codex, can launch here.
 - **What still matches:** the flags the templates use still exist in the installed claude, codex and goose.
 - **What is broken, by observation:**
@@ -479,10 +479,10 @@ A **harness** owns the tool loop, conversation, permissions, and session lifecyc
 | Registry entry                                          | What afox integrates                                                                                                                                                                                       | Evidence and the route worth evaluating                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | ------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **Claude Code** (2.1.337, installed)                    | System brief, named role, explicit session ID, tool pre-approvals, Claude peer instructions, usage-log reader. This is the most complete integration. Tool pre-approval does not enforce a read-only role. | The project recorded a delivered Claude-to-Claude message. The installed version advertises structured input and output, resume, effort, and print sessions that are not saved. Afox uses the interactive launch path. Also available: `-p` with stream-json in and out, `--resume <id>`, `--fork-session`, `--effort`, `--max-budget-usd` (print mode only), real enforcement flags (`--disallowedTools`, `--tools`, `--permission-mode plan`, `--mcp-config` with `--strict-mcp-config`), ACP through the `claude-agent-acp` adapter, and native agent teams for rosters that are all Claude. [Claude session API](https://code.claude.com/docs/en/agent-sdk/sessions) · [Agent teams](https://code.claude.com/docs/en/agent-teams)                                 |
-| **Codex CLI** (0.172.0, installed)                      | Brief passed as a positional user prompt, held by default, usage attributed by guesswork. No afox control of turns or threads.                                                                             | The installed Codex answered a real app-server initialization over standard I/O. Its documented API separates thread resume, turn interrupt, and the final turn event, which are promising integration points; only initialization was exercised here. Also available: `exec --json`; `codex queue --thread <id> --message <text>`, which queues a message for an existing session; `resume`, `fork`, `archive` and `delete`; `app-server generate-ts`, which emits TypeScript bindings; the `-s read-only` sandbox; and ACP through `codex-acp`. **Drift:** `codex debug models` now lists the `gpt-6`, `gpt-6.1` and `gpt-6.2` families, which `providers.yml` rejects. [Codex App Server](https://github.com/openai/codex/blob/main/codex-rs/app-server/README.md) |
+| **Codex CLI** (0.172.0, installed)                      | Brief passed as a positional user prompt, held by default, usage attributed by guesswork. No afox control of turns or threads.                                                                             | The installed Codex answered a real app-server initialization over standard I/O. Its documented API separates thread resume, turn interrupt, and the final turn event, which are promising integration points; only initialization was exercised here. Also available: `exec --json`; `codex queue --thread <id> --message <text>`, which queues a message for an existing session; `resume`, `fork`, `archive` and `delete`; `app-server generate-ts`, which emits TypeScript bindings; the `-s read-only` sandbox; and ACP through `codex-acp`. **Drift:** `codex debug models` now lists the `gpt-6`, `gpt-6.1` and `gpt-6.2` families, which `config/providers.yml` rejects. [Codex App Server](https://github.com/openai/codex/blob/main/codex-rs/app-server/README.md) |
 | **Devin CLI** (not installed)                           | Interactive prompt after a literal `--`, held by default. Afox does not provision the tools listed for the shipped TESTER.                                                                                 | The project recorded an older CLI accepting an agent configuration and ignoring its instructions. Cognition now documents launching the local harness with `devin acp`, a credible way to test Devin as a first-class worker. The ACP site's agent page does not list Devin, only Devin Desktop as a client. [Devin ACP documentation](https://docs.devin.ai/desktop/acp)                                                                                                                                                                                                                                                                                                                                                                                             |
 | **Gemini CLI** (not installed)                          | Interactive prompt flag and a held pane by default. No afox messaging, cancellation, or session restore.                                                                                                   | Gemini documents headless execution with streamed JSON events. Such a stream can prove progress and completion. Session continuation and cancelling a running turn deserve separate tests. The ACP site lists `gemini --acp`. CAO's provider list names Antigravity CLI rather than Gemini CLI, so confirm which binary is current. [Gemini headless reference](https://geminicli.com/docs/cli/headless/)                                                                                                                                                                                                                                                                                                                                                             |
-| **"Copilot" through OpenCode** (opencode not installed) | The executable is `opencode` and the inference route is GitHub Copilot. Argv fixtures in both reviews showed the shipped template dropping its model argument. Native GitHub Copilot CLI has no entry.     | This machine has a `copilot.exe` shim on the PowerShell PATH, while `opencode` is absent. Declare OpenCode and native Copilot as distinct integrations. OpenCode documents an ACP command with an explicit authentication error. GitHub Copilot now has its own CLI with ACP (`copilot --acp --stdio`, public preview), although `providers.yml` says no standalone CLI exists. CAO enforces tool limits on it for real (`--deny-tool`). [OpenCode ACP](https://opencode.ai/docs/cli/acp/) · [ACP registry](https://github.com/agentclientprotocol/registry)                                                                                                                                                                                                          |
+| **"Copilot" through OpenCode** (opencode not installed) | The executable is `opencode` and the inference route is GitHub Copilot. Argv fixtures in both reviews showed the shipped template dropping its model argument. Native GitHub Copilot CLI has no entry.     | This machine has a `copilot.exe` shim on the PowerShell PATH, while `opencode` is absent. Declare OpenCode and native Copilot as distinct integrations. OpenCode documents an ACP command with an explicit authentication error. GitHub Copilot now has its own CLI with ACP (`copilot --acp --stdio`, public preview), although `config/providers.yml` says no standalone CLI exists. CAO enforces tool limits on it for real (`--deny-tool`). [OpenCode ACP](https://opencode.ai/docs/cli/acp/) · [ACP registry](https://github.com/agentclientprotocol/registry)                                                                                                                                                                                                          |
 | **Goose with Ollama** (1.51.0, installed)               | Goose receives a system brief. The local profile starts five Goose processes under the default hold policy. The project recorded them idle before a first turn.                                            | The installed Goose answered a real ACP `initialize`, negotiated protocol v1, and advertised `loadSession: true`. Afox invokes `goose session` instead. The handshake proves a machine-readable interface exists; interrupt and restore still need an end-to-end test. Also available: `goose serve` (ACP over HTTP and WebSocket), `session --resume --session-id`, and `--max-turns`. [Goose CLI](https://github.com/aaif-goose/goose/blob/main/documentation/docs/guides/goose-cli-commands.md)                                                                                                                                                                                                                                                                    |
 
 **Current test coverage: none.**
@@ -492,7 +492,7 @@ A **harness** owns the tool loop, conversation, permissions, and session lifecyc
 - None of this establishes that the shipped Claude developer can assign the shipped Devin tester, receive its result, and pass the same revision to the Codex reviewer.
 - "Nothing is proven by reading it" is good discipline, but it has been treated as "nothing can be tested". The project's codename probe is exactly the right check; it needs to be a script that runs on every version change (see Compatibility) rather than a sentence in the README.
 
-[Registry](providers.yml) · [Shipped roles](roles.yml) · [Local profile](roles.local.yml)
+[Registry](config/providers.yml) · [Shipped roles](config/roles.yml) · [Local profile](config/roles.local.yml)
 
 ### The control interface afox should own
 
@@ -547,7 +547,7 @@ For example, after a Codex reviewer asks to stop a Devin test, an operator shoul
 
 With the shipped hosted profile and default hold policy, a successful fleet launch starts **three Claude processes and two holding wrappers**. The all-Goose profile makes all five roles eligible to start immediately.
 
-An idle process alone does not establish token spend or a memory write. The waste that is certain is eager allocation and startup coupling: every configured binary must pass preflight, so an absent tester can prevent an architect from starting on a design-only ticket. Releasing every held pane can create conversations the user never needed. History, memory writes, and billing then depend on the harness, settings, and first turn. [Fleet preflight and launch](fleet.sh) · [Local role configuration](roles.local.yml)
+An idle process alone does not establish token spend or a memory write. The waste that is certain is eager allocation and startup coupling: every configured binary must pass preflight, so an absent tester can prevent an architect from starting on a design-only ticket. Releasing every held pane can create conversations the user never needed. History, memory writes, and billing then depend on the harness, settings, and first turn. [Fleet preflight and launch](bin/fleet.sh) · [Local role configuration](config/roles.local.yml)
 
 **What eager launch costs once panes take a turn:**
 
@@ -585,14 +585,14 @@ Afox's five roles express a useful division of labor. Their briefs leave importa
 - The reviewer is told to message DEVELOPER directly, even when its harness lacks that channel.
 - Neither instruction defines the evidence that lets the workflow advance.
 
-The README specifies a stronger gate, including retesting and escalation on the fourth cycle. Nothing implements it: no cycle count is stored anywhere, ORCHESTRATOR's prompt doesn't mention the rule, and effort selection and per-ticket worker replacement have no implementation. That policy belongs in the coordinator, where it survives a change of harness. [Role definitions](roles.yml) · [Functional specs and project gate](README.md#afox--functional-specs)
+The README specifies a stronger gate, including retesting and escalation on the fourth cycle. Nothing implements it: no cycle count is stored anywhere, ORCHESTRATOR's prompt doesn't mention the rule, and effort selection and per-ticket worker replacement have no implementation. That policy belongs in the coordinator, where it survives a change of harness. [Role definitions](config/roles.yml) · [Functional specs and project gate](README.md#afox--functional-specs)
 
 **Measured side by side:**
 
 - **Afox:** five roles of 3–6 sentences each.
   - The brevity is deliberate: the role skill says "three sentences is usually enough".
   - The real contract is left to `AGENTS.md` and `.agents/skills`. A target repo may have neither, and Claude Code never reads `.agents/`.
-  - `roles.local.yml` rewrites all five roles by hand in a shorter form for small models.
+  - `config/roles.local.yml` rewrites all five roles by hand in a shorter form for small models.
 - **devsforge:** 13 agents of 140–388 lines each. Each has:
   - frontmatter with a routing description and least-privilege tools (the reviewer gets `Read, Glob, Grep`, which the harness enforces);
   - checklists and output templates (the review report has a Critical / Important / Minor / Nitpick table with the action each level requires);
@@ -644,10 +644,10 @@ A CLI upgrade might fail loudly at launch, silently ignore a brief, change a tru
 
 **Drift already present:**
 
-- **The codex model list in `providers.yml` stops at `gpt-5.6-*`.** `codex debug models` now also lists the `gpt-6`, `gpt-6.1` and `gpt-6.2` families, which afox's validator rejects.
-- **`providers.yml` says Copilot "is not a standalone CLI".** It now is one, with ACP. CAO's provider list names Antigravity CLI and not Gemini CLI.
-- **The codex logs afox reads are moving.** Codex still writes `rollout-*.jsonl` today, but it ships `migrate-rollouts` (to "paginated thread history") and keeps more and more state in SQLite (`goals`, `logs`, `memories`, `queue`). `cost.mjs`'s codex reader is one migration away from silently reading nothing.
-- **Claude's docs say its transcript format "changes between versions"** and advise against parsing it. `cost.mjs` parses it.
+- **The codex model list in `config/providers.yml` stops at `gpt-5.6-*`.** `codex debug models` now also lists the `gpt-6`, `gpt-6.1` and `gpt-6.2` families, which afox's validator rejects.
+- **`config/providers.yml` says Copilot "is not a standalone CLI".** It now is one, with ACP. CAO's provider list names Antigravity CLI and not Gemini CLI.
+- **The codex logs afox reads are moving.** Codex still writes `rollout-*.jsonl` today, but it ships `migrate-rollouts` (to "paginated thread history") and keeps more and more state in SQLite (`goals`, `logs`, `memories`, `queue`). `src/cost/cost.mjs`'s codex reader is one migration away from silently reading nothing.
+- **Claude's docs say its transcript format "changes between versions"** and advise against parsing it. `src/cost/cost.mjs` parses it.
 - **How the brief reaches each agent was verified once, by hand, on one version.** That covers the system-prompt versus first-message channel and devin's ignored `--agent-config`.
 
 | When                                      | What to verify                                                                                                                                                                                                                                                                                                                                                                      | Decision it enables                                                                                                                                                                                                               |
@@ -717,21 +717,21 @@ These are comparisons of documented designs. The local Goose and Codex handshake
 
 **Build or adopt:** before writing the coordinator, spend about two days driving claude (`claude-agent-acp`), codex (`codex-acp` or app-server) and goose (`goose acp`) through the canary in the compatibility table. Do it twice: once from a roughly 200-line ACP client of afox's own, and once through acpx or CAO. If either of those passes, keep afox as the roles, gate, budgets and ledger on top of it.
 
-**Make tmux optional.** A supervisor process or local service can manage workers through standard I/O even when no terminal is attached. A CLI can expose status, approval, attach, and cancel. tmux can still be an excellent opt-in view for someone who wants to drive the native terminal interface. A headless workflow should survive a terminal resize, copy and paste, a changed prefix, a disconnected client, and a supervisor restart. Test the human interface separately in macOS Terminal or iTerm2, in Windows Terminal along with the supported MSYS2 path, and in a Linux terminal; those are separate compatibility claims. [tmux settings](tmux.conf) · [Documented input behavior](README.md#keys) · [Session lifetime](fleet.sh)
+**Make tmux optional.** A supervisor process or local service can manage workers through standard I/O even when no terminal is attached. A CLI can expose status, approval, attach, and cancel. tmux can still be an excellent opt-in view for someone who wants to drive the native terminal interface. A headless workflow should survive a terminal resize, copy and paste, a changed prefix, a disconnected client, and a supervisor restart. Test the human interface separately in macOS Terminal or iTerm2, in Windows Terminal along with the supported MSYS2 path, and in a Linux terminal; those are separate compatibility claims. [tmux settings](config/tmux.conf) · [Documented input behavior](README.md#keys) · [Session lifetime](bin/fleet.sh)
 
 The concrete tmux problems:
 
 - **Human input and display:**
   - mouse mode takes over text selection (the README records this);
   - the global prefix `C-\` collides with terminal and editor bindings;
-  - tmux passes Shift+Enter as a plain Enter unless `extended-keys` is on, which `tmux.conf` doesn't set, so multi-line input in Claude or codex behaves differently inside afox;
+  - tmux passes Shift+Enter as a plain Enter unless `extended-keys` is on, which `config/tmux.conf` doesn't set, so multi-line input in Claude or codex behaves differently inside afox;
   - image paste and drag-and-drop go through another layer;
   - the scroll wheel fights full-screen programs;
   - five programs tiled on a laptop screen get about 60 columns each, and the layout fails outright at 80×24.
 - **Windows:**
-  - native Windows programs (claude.exe, codex.exe, goose.exe, node.exe) run inside MSYS2's tmux through Cygwin's pseudo-console bridge, so glitches in input, resizing and mouse handling are structural, not fixable in `tmux.conf`;
+  - native Windows programs (claude.exe, codex.exe, goose.exe, node.exe) run inside MSYS2's tmux through Cygwin's pseudo-console bridge, so glitches in input, resizing and mouse handling are structural, not fixable in `config/tmux.conf`;
   - the route needs three shells: Git Bash, MSYS2, and cmd or PowerShell;
-  - it has already produced three bugs from the Windows-versus-POSIX path forms (afox-r66, afox-ch0, and the Claude log folder `cost.mjs` computes).
+  - it has already produced three bugs from the Windows-versus-POSIX path forms (afox-r66, afox-ch0, and the Claude log folder `src/cost/cost.mjs` computes).
 - **Control:** `send-keys` and `capture-pane` are the whole API. That gives no state and no acknowledgement, and creates the dialog-answering hazard above.
 - **Global side effects:** afox applies global mouse and prefix settings, re-points `~/.tmux.conf`, and changes detach behaviour on the target session.
 
@@ -786,14 +786,14 @@ Still valid. "Codex" marks Codex's observations on an isolated tmux 3.7c server 
 
 **P1: fix before trusting a launch**
 
-- **Launching can kill an unrelated window** (`fleet.sh:133`). With only a window named `fleet-notes`, tmux resolved the launcher's `session:fleet` target to `fleet-notes`, and the first destructive operation uses that target. Even an exact name match would let afox kill a window the user created. Record the window ID and mark ownership when afox creates the window, and require both before replacing it. (Codex)
-- **Five roles fail at 80×24** (`fleet.sh:187`). The fifth split failed with "no space for a new pane", leaving four panes. The launcher repeatedly halves the newest pane, tiles only after the last split, and labels panes only after every split succeeds. Rebalance while building, and keep the previous fleet until its replacement is ready. This is a second explanation for afox-e91; a lock alone won't fix it. (Codex)
-- **A held worker loses its first assignment** (`hold.sh:17`). `hold.sh` reads and discards the first line. Queue the assignment, release the worker, and wait for an acknowledgement before marking it assigned. (Codex)
-- **Claude spend is overstated, and a budget stop can trigger falsely** (`cost.mjs:65`).
+- **Launching can kill an unrelated window** (`bin/fleet.sh:133`). With only a window named `fleet-notes`, tmux resolved the launcher's `session:fleet` target to `fleet-notes`, and the first destructive operation uses that target. Even an exact name match would let afox kill a window the user created. Record the window ID and mark ownership when afox creates the window, and require both before replacing it. (Codex)
+- **Five roles fail at 80×24** (`bin/fleet.sh:187`). The fifth split failed with "no space for a new pane", leaving four panes. The launcher repeatedly halves the newest pane, tiles only after the last split, and labels panes only after every split succeeds. Rebalance while building, and keep the previous fleet until its replacement is ready. This is a second explanation for afox-e91; a lock alone won't fix it. (Codex)
+- **A held worker loses its first assignment** (`src/fleet/hold.sh:17`). `src/fleet/hold.sh` reads and discards the first line. Queue the assignment, release the worker, and wait for an acknowledgement before marking it assigned. (Codex)
+- **Claude spend is overstated, and a budget stop can trigger falsely** (`src/cost/cost.mjs:65`).
   - Every transcript line is counted, but lines repeat the same request.
     - Codex found 14 of 21 rows repeating a request ID, message ID and token counts. In a fixture, one 4,000-token request recorded twice reported $0.0400 and BUDGET STOP against a $0.03 threshold, where the true cost was $0.0200.
     - Across six real sessions, Claude measured about 2.6× overcounting from duplicates alone, and 3.9× overall once stale prices are included.
-  - `prices.yml` is stale ($ per million tokens, input / output / cache read):
+  - `config/prices.yml` is stale ($ per million tokens, input / output / cache read):
     - Opus: 5 / 25 / 0.50 against 4 / 20 / 0.20 today;
     - Fable: 10 / 50 / 1.00 against 8 / 40 / 0.20;
     - Haiku: 1 / 5 against 0.10 / 0.50;
@@ -804,21 +804,21 @@ Still valid. "Codex" marks Codex's observations on an isolated tmux 3.7c server 
 
   Count once per request, and give missing data its own state. (Codex, Claude)
 
-- **The budget stop only disables keystrokes** (`cost.mjs:192`). Peer messages and turns already running carry on. Stop the process, or use a Claude `PreToolUse` hook that blocks once over budget. (Codex, Claude)
-- **On Windows, Claude and codex spend reads $0.** The manifest stores the repo path in POSIX form (`/c/...`), so the Claude project folder `cost.mjs` computes doesn't exist, and codex's working-directory comparison fails the same way. (Claude)
-- **A fresh POSIX checkout can't run the installer** (`setup.sh:18`). Git records `setup.sh` as executable but both platform scripts as not executable, and the dispatcher runs them directly. Setup also doesn't check for zsh on Linux, which `fleet.sh` requires. (Codex)
-- **Closing the terminal can end unrelated work** (`fleet.sh:256`). `destroy-unattached` is set on the caller's whole session and never reverted. (Codex, Claude)
-- **`~/.tmux.conf` is re-pointed even when it is the user's own symlink, even in a dry run** (`fleet.sh:85-93`). (Claude)
+- **The budget stop only disables keystrokes** (`src/cost/cost.mjs:192`). Peer messages and turns already running carry on. Stop the process, or use a Claude `PreToolUse` hook that blocks once over budget. (Codex, Claude)
+- **On Windows, Claude and codex spend reads $0.** The manifest stores the repo path in POSIX form (`/c/...`), so the Claude project folder `src/cost/cost.mjs` computes doesn't exist, and codex's working-directory comparison fails the same way. (Claude)
+- **A fresh POSIX checkout can't run the installer** (`setup.sh:18`). Git records `setup.sh` as executable but both platform scripts as not executable, and the dispatcher runs them directly. Setup also doesn't check for zsh on Linux, which `bin/fleet.sh` requires. (Codex)
+- **Closing the terminal can end unrelated work** (`bin/fleet.sh:256`). `destroy-unattached` is set on the caller's whole session and never reverted. (Codex, Claude)
+- **`~/.tmux.conf` is re-pointed even when it is the user's own symlink, even in a dry run** (`bin/fleet.sh:85-93`). (Claude)
 
 **P2**
 
-- **ORCHESTRATOR's first command fails in the intended workflow** (`roles.yml:36`, `board.mjs:13`). From a separate project, `node board.mjs` gives MODULE_NOT_FOUND. From afox itself on Windows, `bd` isn't found (spawnSync ENOENT), even though PowerShell runs the npm shim. (Codex, Claude)
-- **The copilot template drops its model** (`providers.yml:74`). `$OPENCODE_MODEL` expands before the inline assignment takes effect. Pass the resolved model as an argument, and test the argv each adapter actually receives. (Codex, Claude)
-- **Codex usage is attributed by repo and file time** (`cost.mjs:103-125`), so two codex sessions in the same tree can be swapped, and a session file with no recorded working directory is claimed by any pane. (Codex, Claude)
+- **ORCHESTRATOR's first command fails in the intended workflow** (`config/roles.yml:36`, `bin/board.mjs:13`). From a separate project, `node bin/board.mjs` gives MODULE_NOT_FOUND. From afox itself on Windows, `bd` isn't found (spawnSync ENOENT), even though PowerShell runs the npm shim. (Codex, Claude)
+- **The copilot template drops its model** (`config/providers.yml:74`). `$OPENCODE_MODEL` expands before the inline assignment takes effect. Pass the resolved model as an argument, and test the argv each adapter actually receives. (Codex, Claude)
+- **Codex usage is attributed by repo and file time** (`src/cost/cost.mjs:103-125`), so two codex sessions in the same tree can be swapped, and a session file with no recorded working directory is claimed by any pane. (Codex, Claude)
 - **The config parser accepts bad input silently:** inline comments, misspelled keys, inline prompts and duplicate role names all pass, and a file with Windows line endings fails with `missing "repo"`. (Claude)
 - **The documentation has drifted.**
   - The README is five documents merged in commit `f4f5eb7`, and it still links to the four files that were removed.
-  - `roles.yml:8` claims every pane reads `AGENTS.md` and `.agents/skills`; Claude Code never reads `.agents/`. (Claude)
+  - `config/roles.yml:8` claims every pane reads `AGENTS.md` and `.agents/skills`; Claude Code never reads `.agents/`. (Claude)
 
 **Regression test to add first** (Codex): start with an unrelated `fleet-notes` window, build five dummy roles at 80×24, and prove that the unrelated window survives both success and failure.
 
@@ -1055,7 +1055,7 @@ The numbers below come from `--rejudge`. It re-judged every saved reply offline 
 
 ### Row 3 through the gate service (17 December 2026)
 
-`qualify/adoption-row3.mjs` runs row 3 through `gate/service.mjs`, with real workers over ACP: one process per assignment, over stdio (`gate/acp.mjs`). Kandev is not involved, because the gate service dispatches workers itself (M2, "Dispatch").
+`qualify/adoption-row3.mjs` runs row 3 through `src/gate/service.mjs`, with real workers over ACP: one process per assignment, over stdio (`src/gate/acp.mjs`). Kandev is not involved, because the gate service dispatches workers itself (M2, "Dispatch").
 
 - **Isolation.** Each run gets a throwaway git repository with the ticket branch in its own worktree, and a throwaway Beads database. HOME and the gate key are inside the run's folder.
 - **Snapshots.** Before TESTER, REVIEWER or ARCHITECT works on a revision, the runner writes a read-only snapshot of it. It also runs `node --test` there itself, so every TESTER verdict can be compared with an observed test run.
@@ -1070,8 +1070,8 @@ The numbers below come from `--rejudge`. It re-judged every saved reply offline 
 
 **Role mapping, and why:**
 
-- **The judging roles decide the gate's path.** Row 1 showed that Codex agrees with the mechanical gate and the small local model does not. So TESTER and ARCHITECT are Codex, and so is REVIEWER in the later runs. `roles.yml` also gives REVIEWER to Codex.
-- **DEVELOPER is Goose or a script.** `roles.yml` gives DEVELOPER to Claude, which is not part of this row. The scenarios need revisions that pass or fail on cue. A real DEVELOPER therefore gets a work order with the exact file content, and it does the git work and the reply itself. The script does the same without a model.
+- **The judging roles decide the gate's path.** Row 1 showed that Codex agrees with the mechanical gate and the small local model does not. So TESTER and ARCHITECT are Codex, and so is REVIEWER in the later runs. `config/roles.yml` also gives REVIEWER to Codex.
+- **DEVELOPER is Goose or a script.** `config/roles.yml` gives DEVELOPER to Claude, which is not part of this row. The scenarios need revisions that pass or fail on cue. A real DEVELOPER therefore gets a work order with the exact file content, and it does the git work and the reply itself. The script does the same without a model.
 
 **Scenarios:**
 
@@ -1382,7 +1382,7 @@ The MARKET REVIEW's decision stands: compare before writing a coordinator. M0 co
 
    Codex and Claude need a hosted test budget (section 8).
 3. **The acpx comparison,** only for the scenarios Kandev failed.
-   - **Closed on 2026-12-17.** The acpx bullet above names a fallback: "a direct ACP client of about 200 lines". `gate/acp.mjs` is that client (141 lines), and row 3 ran on it. acpx itself was not run. The [pilot decision record](#pilot-decision-record-17-december-2026) takes this direct client as the base.
+   - **Closed on 2026-12-17.** The acpx bullet above names a fallback: "a direct ACP client of about 200 lines". `src/gate/acp.mjs` is that client (141 lines), and row 3 ran on it. acpx itself was not run. The [pilot decision record](#pilot-decision-record-17-december-2026) takes this direct client as the base.
 
 **One counterexample outweighs a long feature list.** That covers lost work, unintended routing to the cloud, or approval of a stale revision.
 
@@ -1510,7 +1510,7 @@ A role contract can also be applied inside an existing worker without allocating
 **Generate each harness's version of a role from that single definition.**
 
 - Under Integrate, the output is a Kandev agent profile plus a prompt.
-- Use a system prompt where the harness has one, the first message where it doesn't, and a short form for small local models. The short form replaces the hand-written `roles.local.yml`.
+- Use a system prompt where the harness has one, the first message where it doesn't, and a short form for small local models. The short form replaces the hand-written `config/roles.local.yml`.
 - **Where the harness enforces tool limits, pass them:** Claude Code's `--disallowedTools` and `--tools`, Copilot CLI's `--deny-tool`, OpenCode, Kiro. Kandev profiles carry CLI flags, so enforcement still depends on each harness.
 - **Where it only has the prompt** (Codex and others), make that version longer and stricter, and show the gap before dispatch.
 - **Project specifics come from the target repo** as guides, not from the role. Deliver them with the assignment or through each harness's native mechanism; Claude Code never reads `.agents/`.
@@ -1600,15 +1600,15 @@ A role contract can also be applied inside an existing worker without allocating
 | Fix | Exit evidence |
 |---|---|
 | **Window ownership and layout:** record the window ID and an ownership marker, and replace only a window afox owns. Rebalance panes while splitting, and keep the old fleet until the new one is ready. This also covers `afox-e91`. | Regression test: an unrelated `fleet-notes` window survives a launch of five dummy roles at 80×24, both when the launch succeeds and when it fails. |
-| **Held panes:** `hold.sh` passes the first line through to the provider. | A held pane's first assignment reaches the provider, checked with a nonce. |
+| **Held panes:** `src/fleet/hold.sh` passes the first line through to the provider. | A held pane's first assignment reaches the provider, checked with a nonce. |
 | **Global side effects:** run on a dedicated tmux server with its own config. Stop re-pointing `~/.tmux.conf`, and stop setting `destroy-unattached` on the caller's session. | A dry run and a real run both leave `~/.tmux.conf` and the caller's session options unchanged. |
 | **Documentation:** <br>• separate the five documents merged into the README; <br>• fix the stale comparison rows, the model tables, the fleet skill's "unverified" note, the `.agents/` claim, the claim that Copilot is "not a standalone CLI", and the status of `afox-m1z`; <br>• state plainly that `--cost` overstates spend and that the budget stop doesn't stop a running agent. | Every claim in the README matches the code, or a dated observation. |
 | **Backlog:** reconcile the Mac's Beads database (`afox-2cq`). The gate work needs these tickets whichever runtime wins. | `issues.jsonl` contains `afox-99q`, `afox-2fc`, the `afox-3u9.x` tickets and `afox-702`. Done 2026-12-16; `afox-5lf` was dropped as obsolete (M1–M4 replace it). |
 
 **Deferred unless `fleet` stays beyond the pilot:**
 
-- the `cost.mjs` rewrite and a budget stop that actually stops;
-- the Copilot template, `board.mjs` on Windows, the model-list check, and the stricter config parser (`afox-pqw`);
+- the `src/cost/cost.mjs` rewrite and a budget stop that actually stops;
+- the Copilot template, `bin/board.mjs` on Windows, the model-list check, and the stricter config parser (`afox-pqw`);
 - setup scripts and pane borders (`afox-wbv`).
 
 **The Windows port tickets** (`afox-r0s`, `afox-899`, `afox-uvj`) mostly lose their purpose, because Kandev ran on Windows without tmux or WSL. Pause them until the pilot decides. **Decided 17 December (Build):** they stay paused; they port `fleet` (MSYS2 and tmux), which M4 retires. Native Windows for afox's own dispatch gets a new M3 ticket instead.
@@ -1632,7 +1632,7 @@ Then write the section 4 policy fixtures against it.
 **Status on 2026-12-07:**
 - **Done:** the fake harness (`qualify/fake-acp-agent.mjs`) with every behaviour above, plus late output after a cancel, as text or as tool calls.
 - **Done:** the Kandev turn-attribution test and the API coverage check, built on that harness ([findings](#model-free-attribution-test-7-december-2026)).
-- **Done:** the gate (`gate/gate.mjs`), with the three section 4 fixtures as tests. It is a pure state machine, not yet wired to Beads or Kandev; that wiring is M2.
+- **Done:** the gate (`src/gate/gate.mjs`), with the three section 4 fixtures as tests. It is a pure state machine, not yet wired to Beads or Kandev; that wiring is M2.
 
 **Status on 2026-12-17: M0 is done.** Rows 2 and 3 are met (row 3 through the gate service only), row 1 is not met, and the [pilot decision record](#pilot-decision-record-17-december-2026) below covers every exit item.
 
@@ -1648,7 +1648,7 @@ Then write the section 4 policy fixtures against it.
 
 #### Pilot decision record (17 December 2026)
 
-**Decision: Build, thin.** The gate service's own ACP dispatch (`gate/acp.mjs`, `gate/service.mjs`) becomes the base of the afox coordinator. Kandev is not used in the first release. This closes M0 (afox-739).
+**Decision: Build, thin.** The gate service's own ACP dispatch (`src/gate/acp.mjs`, `src/gate/service.mjs`) becomes the base of the afox coordinator. Kandev is not used in the first release. This closes M0 (afox-739).
 
 - The orchestrator took this decision while the user was away, as the user asked. **ASSUMPTION:** the user reviews it and can reverse it.
 - "Thin" means: build only the M1 list below for Goose and Codex, headless, macOS first. Do not build all of section 2's coordinator at once.
@@ -1818,9 +1818,9 @@ Two things this decision does **not** rest on: row 3 was never tried through Kan
 - Keep ORCHESTRATOR's project identity and ARCHITECT's design context across tickets. Allocate developer, tester and reviewer conversations per ticket, as their stages become ready.
 - Configure role guides per project.
 
-**The gate service, first slice (afox-99q, 16 December 2026).** The smallest wiring of `gate/gate.mjs` that adoption gate row 3 needs. It does not depend on Kandev or the tmux fleet, so it stands whatever the pilot decision is.
+**The gate service, first slice (afox-99q, 16 December 2026).** The smallest wiring of `src/gate/gate.mjs` that adoption gate row 3 needs. It does not depend on Kandev or the tmux fleet, so it stands whatever the pilot decision is.
 
-- **Close.** `gate/service.mjs start --branch <ticket branch>` records the ticket branch and creates a Beads `human` gate that blocks the ticket. Beads itself then refuses `bd close` on the ticket while that gate is open (checked on bd 1.4.0). `close` takes no ref: it reads only `refs/heads/<ticket branch>`, so a tag, another branch or a SHA at the decided commit cannot stand in for the tip. It closes only when the replayed state has a terminal decision and, for `done`, the decision's revision is that tip. It logs an intent, resolves the Beads gate, closes the ticket, and logs the outcome; if `bd close` fails it re-opens the Beads gate, so the ticket stays blocked. If afox dies between resolving the gate and closing the ticket, a plain `bd close` succeeds until the next gate command: `status` reports that window as a violation ("resolved by an interrupted close"), and the next command of any kind but `status` (which only reads) re-opens the gate and logs it. The close reason carries the decision, including ARCHITECT's outcome and reason.
+- **Close.** `src/gate/service.mjs start --branch <ticket branch>` records the ticket branch and creates a Beads `human` gate that blocks the ticket. Beads itself then refuses `bd close` on the ticket while that gate is open (checked on bd 1.4.0). `close` takes no ref: it reads only `refs/heads/<ticket branch>`, so a tag, another branch or a SHA at the decided commit cannot stand in for the tip. It closes only when the replayed state has a terminal decision and, for `done`, the decision's revision is that tip. It logs an intent, resolves the Beads gate, closes the ticket, and logs the outcome; if `bd close` fails it re-opens the Beads gate, so the ticket stays blocked. If afox dies between resolving the gate and closing the ticket, a plain `bd close` succeeds until the next gate command: `status` reports that window as a violation ("resolved by an interrupted close"), and the next command of any kind but `status` (which only reads) re-opens the gate and logs it. The close reason carries the decision, including ARCHITECT's outcome and reason.
 - **Merge.** `merge --into <branch>` refuses unless that branch is checked out at `--repo` and is not the ticket branch, runs `mergeCheck` on the ticket branch's tip, and only then runs `git merge --no-ff` of that commit. It logs the real outcome (a merge commit, or already up to date). It installs no git hooks.
 - **Start.** `start` takes the log lock before it creates the Beads gate, and refuses when the log exists, when Beads holds a head for a missing log (a fresh clone), or when the ticket already has an open afox gate.
 - **Log.** One file per ticket, `<git common dir>/afox-gate/<ticket>.jsonl`. It is outside every working tree, shared by all worktrees of the repository, and never committed. One JSON object per line: `start` (ticket, branch, attempt, criteria, policy, Beads gate ID), `event` (a gate event with its result, rejected ones included), or `action` (a close or merge attempt, or a lost worker). Each line has a sequence number, the previous line's hash, and its own hash: an HMAC-SHA256 keyed with a per-user key outside the repository (`~/.config/afox/gate-key`). After each write, synced to disk, the head (sequence number and hash) is stored in Beads (`bd kv`, key `afox-gate.<ticket>`). A lock file with the writer's PID and process start time serializes writers.
@@ -1836,7 +1836,7 @@ Two things this decision does **not** rest on: row 3 was never tried through Kan
   - **Worker files.** While a worker runs, a file next to the log holds its PID, start value, command, spawn time (`at`) and owner (the PID and start value of the afox process that started it). The file is signed with the gate key; reap sets an unsigned or badly signed file aside (`.refused`), reports it in the dispatch result, and stops nothing it names. The operator reviews and removes `.refused` files; afox never deletes them. A worker can also break its own file, so that its leftovers survive a crash; that is reported, not silent. If the file cannot be written, the worker is stopped and the dispatch fails. On POSIX, the file also lists all the worker's descendants, with process group, start value and command, checked every second and once more before the worker is stopped, so a child that detaches into its own session is stopped by PID too, at the end of the call and by a later reap.
   - **Reap.** The next dispatch stops leftovers only when their owner is gone (no live process with that PID and start value), so a dispatch still running elsewhere keeps its worker. A live recorded PID, worker or descendant, is stopped only if it has the recorded start value (otherwise the PID was reused) and runs the recorded command. Only a live, checked worker gets a group kill (its live leader keeps the group its own). A dead PID never gets one: once the PID is reused, a new process can lead a group with that ID (for example the first process of a shell pipeline), and that group can hold anyone's processes. After the leader is gone, its group is stopped PID by PID from the recorded descendants, each checked the same way. Start values are compared only for equality: on Linux the clock-tick field of `/proc/<pid>/stat` (fixed for the process's life; `ps lstart` moves when the wall clock is stepped), on macOS `ps lstart` (whole seconds), on Windows `Get-Process` StartTime.
   - **Known limits.** A crash within a second of the spawn, before the first check, leaves a detached child alive; so does a child that detaches less than a second before a crash. A child that double-forks and is re-parented to launchd or init is never found. On Windows no descendants are recorded, and the tree is found only through live parent links: a worker that already exited leaves its children running, and so does a child whose parent exited first. If the process list cannot be read, only the worker is stopped. A descendant that exits and has its PID reused between the list and its `taskkill` (milliseconds) can be the wrong process. On macOS, a reused PID that starts within the same second as the record is not told apart. After a crash, group members that started within the last second before it are not recorded, and survive if the leader is already gone. A worker with the gate key can still sign a file that names any same-user process with its command (the tamper model above).
-  - **Windows and Linux are unit-tested only.** The `taskkill`, `Get-Process` and `Get-CimInstance` commands, the parsing of their output (hand-written process lists, CreationDate in ISO 8601 and WMI form), the choice of which descendants to stop, and the `/proc/<pid>/stat` parsing have unit tests (`gate/acp.test.mjs`); nothing has run on Windows or Linux. In particular, the stale-parent fix for Windows (afox-e2t) has not been run on a real Windows machine. It assumes that `Get-Process` StartTime and `Get-CimInstance` CreationDate agree to the millisecond (ASSUMPTION, not checked); if they do not, no worker is stopped through a reap and each is reported.
+  - **Windows and Linux are unit-tested only.** The `taskkill`, `Get-Process` and `Get-CimInstance` commands, the parsing of their output (hand-written process lists, CreationDate in ISO 8601 and WMI form), the choice of which descendants to stop, and the `/proc/<pid>/stat` parsing have unit tests (`src/gate/acp.test.mjs`); nothing has run on Windows or Linux. In particular, the stale-parent fix for Windows (afox-e2t) has not been run on a real Windows machine. It assumes that `Get-Process` StartTime and `Get-CimInstance` CreationDate agree to the millisecond (ASSUMPTION, not checked); if they do not, no worker is stopped through a reap and each is reported.
 - **Retry limit.** A new gate policy value, `retryLimit` (2): when one stage has lost three owners, the next reassignment parks the ticket as blocked instead (the retry cap in section 4). This is the one behaviour change to `gate.mjs`; `rejectLimit` is read only by the service.
 - **Lock.** A writer takes over a lock whose holder is gone: no live process has the recorded PID with the recorded start time (a live PID with another start time is a reused PID). Takeovers of one dead holder go through one exclusive marker file, and the new lock replaces the old one by rename, so the lock file is never missing and two writers cannot both take it. The takeover is logged (`lock-takeover`, with the dead holder). A waiting writer reads the holder's start value once per lock content and second (each read starts `ps`, or PowerShell on Windows); between reads it only checks that the PID is alive. A writer removes the lock only if it still holds its own content.
 - **Status.** `status` cross-checks Beads and reports a ticket closed, or an afox gate resolved, unlinked or deleted, outside the gate, and an afox gate resolved by an interrupted close while no live process holds the lock.
@@ -1962,7 +1962,7 @@ Broaden the roster or redesign the UI only after the pilot decision is recorded.
 - The README names `afox-99q` and `afox-2fc` for the gate and the per-ticket lifecycle, but they exist only in the Mac's database. Check their status during the Beads reconciliation (`afox-2cq`) before creating duplicates.
 - **After the pilot decision (17 December, Build):** the Kandev integration tickets (`afox-bu0` ledger, `afox-6tl` dispatch guard) are re-targeted at the gate service's dispatch. `afox-zlt` covers mid-turn cancel and child stop in that dispatch, `afox-2fc` the per-ticket named workers (Goose and Codex resume), `afox-qs5` the cutover checks without Kandev, and `afox-o7d` row 1 through the gate's dispatch, as M2 exit evidence. New: an early M1 check of Codex resume over ACP, and an M3 qualification of the dispatch on native Windows.
 
-**Config format (`afox-pqw`), decided: YAML stays on disk.** `roles.yml`, `providers.yml` and `prices.yml` keep their comments and their `prompt: |` blocks, which are the most readable part of the roster and which JSON cannot hold. One loader, `config.mjs`, parses them with the `yaml` package and checks the result with `zod` schemas, so a wrong field names the file, the role or provider, the field and what was expected, in place of the two hand-written parsers that shifted fields or returned empty strings. Both packages are pinned in `package-lock.json` with sha512 hashes and installed by `npm ci`. The `0x1f` record stream from `roles.mjs` to `fleet.sh` stays: data still has to cross into zsh, and any replacement is another delimiter or an `eval`.
+**Config format (`afox-pqw`), decided: YAML stays on disk.** `config/roles.yml`, `config/providers.yml` and `config/prices.yml` keep their comments and their `prompt: |` blocks, which are the most readable part of the roster and which JSON cannot hold. One loader, `src/config/config.mjs`, parses them with the `yaml` package and checks the result with `zod` schemas, so a wrong field names the file, the role or provider, the field and what was expected, in place of the two hand-written parsers that shifted fields or returned empty strings. Both packages are pinned in `package-lock.json` with sha512 hashes and installed by `npm ci`. The `0x1f` record stream from `src/config/roles.mjs` to `bin/fleet.sh` stays: data still has to cross into zsh, and any replacement is another delimiter or an `eval`.
 
 **Decisions for the user:**
 

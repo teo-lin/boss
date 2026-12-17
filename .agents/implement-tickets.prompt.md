@@ -36,14 +36,14 @@ tmux capture-pane -p -t '<sess>:fleet.0' | tail -40
 ```
 
 A test you wrote yourself to match your own hypothesis is not an observation. An argument about
-what the script should do is not an observation. `FLEET_DRY_RUN=1 ./fleet.sh` proves the composed
+what the script should do is not an observation. `FLEET_DRY_RUN=1 ./bin/fleet.sh` proves the composed
 command only — never the behaviour.
 
 When you close a ticket, the reason must state what you saw, not what you changed.
 
 ## Spawning a real fleet — read before you plan
 
-`AGENTS.md` forbids running `fleet` or `fleet.sh` unprompted: each pane is a billable agent
+`AGENTS.md` forbids running `fleet` or `bin/fleet.sh` unprompted: each pane is a billable agent
 session, and `user`-style panes (codex, devin, gemini) start spending the moment they spawn.
 
 Three tickets below need a live fleet. Plan them so that **one** approved fleet session collects
@@ -71,13 +71,13 @@ flag actually does something before you wire a provider to it — plant a codena
 
 Every shortcut must be pressed against a live fleet window. Fold this into the same fleet session
 as ticket 1. Fix what fails (root bindings via `bind -n` if the prefix is the cause) or delete the
-row from the table. Edit `tmux.conf` in the repo — never `~/.tmux.conf`, which is a symlink to it.
+row from the table. Edit `config/tmux.conf` in the repo — never `~/.tmux.conf`, which is a symlink to it.
 
 ### 3. `afox-3u9.2` — cost and token monitoring
 
 The only ticket here that is plain construction. Needs a live fleet only to demonstrate the 80%
 warning and the 100% stop with a deliberately low budget. Budget value goes in `.env` or
-`roles.yml`, never hard-coded.
+`config/roles.yml`, never hard-coded.
 
 ### 4. `afox-3u9.3` — agent-to-agent messaging
 
@@ -105,7 +105,7 @@ criteria. Leave it alone.
 - Do not commit, push, merge or rebase. Leave your work in the working tree.
 - Do not touch the `# >>> tmux fleet >>>` managed block in the user's shell rc; `setup.sh` owns it.
 - Code comments: 1–2 lines, only for a non-obvious "why" or a trap. The existing comments in
-  `fleet.sh` are the standard — each one records a failure that happened silently.
+  `bin/fleet.sh` are the standard — each one records a failure that happened silently.
 - When a ticket closes, delete its entry from the README **Unverified** section and update the
   matching row in `SPECS.md`. The acceptance criteria name which ones.
 

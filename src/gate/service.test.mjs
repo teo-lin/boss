@@ -1,5 +1,5 @@
 // The gate service against the fake ACP agent, throwaway git repositories and a throwaway Beads database.
-//   GATE_TEST_DIR=<scratch dir outside any git repository> node --test gate/service.test.mjs
+//   GATE_TEST_DIR=<scratch dir outside any git repository> node --test src/gate/service.test.mjs
 
 import { after, before, test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -14,7 +14,7 @@ import { POLICY } from './gate.mjs'
 import { anchor, brief, close, confirmAnchor, dispatch, load, logPath, merge, parseReply, reap, record, reopen, start, status } from './service.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
-const FAKE = join(HERE, '..', 'qualify', 'fake-acp-agent.mjs')
+const FAKE = join(HERE, '..', '..', 'qualify', 'fake-acp-agent.mjs')
 const SERVICE = join(HERE, 'service.mjs')
 const BD = ['--sandbox']
 const hasBd = spawnSync('bd', ['--version']).status === 0

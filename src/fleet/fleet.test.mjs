@@ -1,15 +1,16 @@
-// fleet.sh on a private tmux server, home and state dir, with dummy providers that spend nothing: node --test fleet.test.mjs
+// fleet.sh on a private tmux server, home and state dir, with dummy providers that spend nothing: node --test src/fleet/fleet.test.mjs
 
 import { test, beforeEach, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-const FLEET = join(dirname(fileURLToPath(import.meta.url)), 'fleet.sh')
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..')
+const FLEET = join(ROOT, 'bin', 'fleet.sh')
 const hasTmux = spawnSync('tmux', ['-V']).status === 0
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
@@ -109,6 +110,20 @@ test('an unknown session is refused and nothing is built', { skip: !hasTmux }, (
   assert.match(r.stderr, /no tmux session 'nosuch'/)
   assert.equal(JSON.stringify(windows()), before)
   assert.ok(!readdirSync(stateDir).some((f) => f.startsWith('fleet-.')), 'state keyed by an empty session')
+})
+
+test('the old root fleet.sh still runs, and re-points a ~/.tmux.conf link made before tmux.conf moved to config/', () => {
+  const home = join(dir, 'oldhome')
+  mkdirSync(home, { recursive: true })
+  const link = join(home, '.tmux.conf')
+  symlinkSync(join(ROOT, 'tmux.conf'), link)
+  const dry = (entry) => spawnSync(entry, [], { env: { ...env, HOME: home, FLEET_DRY_RUN: '1', FLEET_HOLD: 'all' }, encoding: 'utf8', cwd: dir })
+  const mask = (s) => s.replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g, '<SID>')
+  const old = dry(join(ROOT, 'fleet.sh'))
+  assert.equal(old.status, 0, old.stderr)
+  assert.match(old.stdout, /src\/fleet\/hold\.sh/)
+  assert.equal(mask(old.stdout), mask(dry(FLEET).stdout))
+  assert.equal(readlinkSync(link), join(ROOT, 'config', 'tmux.conf'))
 })
 
 test('a launch, --cost and --release by session name all find the same fleet', { skip: !hasTmux }, () => {
@@ -230,7 +245,7 @@ test("a held pane's first assignment reaches the provider without the stand-down
 test('held copilot panes, built from the shipped providers.yml, stay held and start opencode with the resolved model', { skip: !hasTmux }, async () => {
   const cop = join(dir, 'copilot')
   mkdirSync(cop, { recursive: true })
-  writeFileSync(join(cop, 'providers.yml'), readFileSync(join(dirname(FLEET), 'providers.yml')))
+  writeFileSync(join(cop, 'providers.yml'), readFileSync(join(ROOT, 'config', 'providers.yml')))
   writeFileSync(join(cop, 'roles.yml'), `repo: .
 config_dir: /nonexistent
 provider: copilot.sol
@@ -322,7 +337,7 @@ test('pane commands run under sh, not a default-shell that cannot parse POSIX (f
   mkdirSync(fishy, { recursive: true })
   writeFileSync(join(fishy, 'shell'), `#!/bin/sh\ncase "$2" in *'case '*|*'if ['*) echo "cannot parse: $2" > '${dir}/out/fishy'; exit 127 ;; esac\nexec /bin/sh "$@"\n`)
   writeFileSync(join(dir, 'bin', 'goose'), `#!/bin/sh\nprintf '%s\\n' "$GOOSE_MODEL" > "${dir}/out/goose-$$.args"\nexec sleep 600\n`)
-  writeFileSync(join(fishy, 'providers.yml'), readFileSync(join(dirname(FLEET), 'providers.yml')))
+  writeFileSync(join(fishy, 'providers.yml'), readFileSync(join(ROOT, 'config', 'providers.yml')))
   writeFileSync(join(fishy, 'roles.yml'), `repo: .
 config_dir: /nonexistent
 provider: copilot.sol
@@ -376,16 +391,16 @@ function fakeNpm() {
   return d
 }
 
-test('setup reinstalls a node_modules whose hashes, versions or files do not match the lockfile', { skip: !existsSync(join(dirname(FLEET), 'node_modules', '.package-lock.json')) }, () => {
+test('setup reinstalls a node_modules whose hashes, versions or files do not match the lockfile', { skip: !existsSync(join(ROOT, 'node_modules', '.package-lock.json')) }, () => {
   const npmDir = fakeNpm()
   const calls = join(npmDir, 'calls')
   const deps = join(dir, 'deps')
   const fresh = () => {
     rmSync(deps, { recursive: true, force: true })
     rmSync(calls, { force: true })
-    for (const f of ['package.json', 'package-lock.json', 'node_modules']) cpSync(join(dirname(FLEET), f), join(deps, f), { recursive: true })
+    for (const f of ['package.json', 'package-lock.json', 'node_modules']) cpSync(join(ROOT, f), join(deps, f), { recursive: true })
   }
-  const run = () => spawnSync('/bin/sh', ['-c', '. "$1/setup/common.sh"; install_node_deps "$2"', 'sh', dirname(FLEET), deps],
+  const run = () => spawnSync('/bin/sh', ['-c', '. "$1/setup/common.sh"; install_node_deps "$2"', 'sh', ROOT, deps],
     { env: { ...process.env, PATH: `${npmDir}:${process.env.PATH}` }, encoding: 'utf8' })
   const hidden = join(deps, 'node_modules', '.package-lock.json')
   fresh()
@@ -430,7 +445,7 @@ test('setup stops with a clear message when zsh, or its flock support, is missin
   chmodSync(join(stubs, 'zsh'), 0o755)
   chmodSync(join(stubs, 'linux', 'uname'), 0o755)
   const realZsh = alone('zsh')
-  const setup = (path) => spawnSync('/bin/sh', [join(dirname(FLEET), 'setup.sh'), '--minimal'],
+  const setup = (path) => spawnSync('/bin/sh', [join(ROOT, 'setup.sh'), '--minimal'],
     { env: { HOME: home, SHELL: '/bin/bash', PATH: path }, encoding: 'utf8' })
   const home = join(dir, 'setuphome')
   const rcFiles = () => readdirSync(home).filter((f) => f.startsWith('.bash'))
@@ -451,6 +466,6 @@ test('setup stops with a clear message when zsh, or its flock support, is missin
     const ok = setup(`${os}${farm}:${npmDir}:${realZsh}`)
     assert.equal(ok.status, 0, os + ok.stdout + ok.stderr)
     assert.match(ok.stdout, /zsh {3}\d/)
-    assert.match(readFileSync(join(home, rcFiles()[0]), 'utf8'), /fleet\(\)/)
+    assert.match(readFileSync(join(home, rcFiles()[0]), 'utf8'), /fleet\(\)[^]*\/bin\/fleet\.sh"/)
   }
 })

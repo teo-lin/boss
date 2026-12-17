@@ -16,7 +16,7 @@ We use Beads for issue tracking internally, and Jira externally.
 | TESTER       | `devin.swe`         | `gemini.gemini-3.1-pro`      | Verifies against the running system       | no fixes           | `mcp__browser`, `mcp__cloudwatch`, `mcp__mysql` |
 | REVIEWER     | `codex.gpt-5.6-sol` | `claude.opus`, `devin.codex` | Correctness review, findings to DEVELOPER | no fixes           | `mcp__github`, `mcp__sonarcloud`, `mcp__serena` |
 
-Registry lives in `providers.yml`; `roles.yml` picks one `<provider>.<model>` per pane.
+Registry lives in `config/providers.yml`; `config/roles.yml` picks one `<provider>.<model>` per pane.
 Providers verified on this machine 2026-08-10:
 
 | Provider | How the brief is delivered (`prompt_style`) | Pane wakes up | `tools:` reaches it |
@@ -27,12 +27,12 @@ Providers verified on this machine 2026-08-10:
 | `gemini` | `--prompt-interactive` (`user`)             | held¹         | no                  |
 
 ¹ Only claude has a system-prompt channel. Everywhere else the brief lands as a
-first user turn, which reads as "do this now". `roles.mjs` still appends a stand-down
-line, but a line is a request — so `fleet.sh` runs those panes under `hold.sh`, which
+first user turn, which reads as "do this now". `src/config/roles.mjs` still appends a stand-down
+line, but a line is a request — so `bin/fleet.sh` runs those panes under `src/fleet/hold.sh`, which
 composes the command and does not start the provider until the pane is addressed.
 Observed 2026-09-14 across three consecutive spawns, plus one probe spawn covering
 gemini, copilot and goose: no provider process, no file write, no spend. Press Enter
-in the pane, or `./fleet.sh --release`, to start it.
+in the pane, or `./bin/fleet.sh --release`, to start it.
 A blank line starts it with the stand-down line; any text is sent after the brief as its first
 assignment, without the stand-down. Limits:
 - Only the first line of a multi-line paste becomes the assignment; later lines are typed into the provider after it starts.
@@ -47,7 +47,7 @@ v3000.3.27. Verify a flag does something before wiring a provider to it.
 Check what a change actually produces without paying for N sessions:
 
 ```sh
-FLEET_DRY_RUN=1 ./fleet.sh    # prints each pane's composed command, spawns nothing
+FLEET_DRY_RUN=1 ./bin/fleet.sh    # prints each pane's composed command, spawns nothing
 ```
 
 # Why?
@@ -62,11 +62,22 @@ account-dependent — add it yourself with `-m provider/model` and `prompt_style
 
 ## QuickStart
 
-`tmux.conf` — the original. `~/.tmux.conf` is a symlink to it. Edit this file.
-`fleet.sh` — spawn one pane per role in `roles.yml`.
-`hold.sh` — runs in place of a `user`-style provider until the pane is addressed.
-`board.mjs` — prints the Beads ticket list as markdown checkboxes; ORCHESTRATOR shows it in its own thread.
+`config/tmux.conf` — the original. `~/.tmux.conf` is a symlink to it. Edit this file.
+`bin/fleet.sh` — spawn one pane per role in `config/roles.yml`.
+`src/fleet/hold.sh` — runs in place of a `user`-style provider until the pane is addressed.
+`bin/board.mjs` — prints the Beads ticket list as markdown checkboxes; ORCHESTRATOR shows it in its own thread.
 `setup.sh` — installs a `fleet` shell function into your rc. Idempotent.
+
+Layout:
+
+```text
+bin/        entry points: fleet.sh, board.mjs
+config/     the files you edit: roles.yml, roles.local.yml, providers.yml, prices.yml, tmux.conf
+src/        the code, one folder per area: config/, fleet/, cost/, gate/
+setup/      platform installers that setup.sh runs
+qualify/    test rigs and self-tests for the adoption gate
+fleet.sh    old entry point, kept so a `fleet` function from an older setup still works
+```
 
 ## Keys
 
@@ -98,13 +109,19 @@ cp .env.example .env    # optional: CLAUDE_CONFIG_DIR. Quote the values.
 exec $SHELL             # or just open a new pane
 ```
 
-Requires tmux, node, npm and zsh with the `zsh/system` module (`fleet.sh` is a zsh script and uses `zsystem flock`), on every platform, whatever your login shell is. `setup.sh` checks all four.
+Updating from the flat layout (before `bin/`, `src/` and `config/`): your `fleet` function
+still calls `./fleet.sh` at the root, which now only hands over to `bin/fleet.sh`, so nothing
+breaks. Re-run `./setup.sh` to point the function at `bin/fleet.sh` directly. The next `fleet`
+run re-points `~/.tmux.conf` at `config/tmux.conf`. A bare `FLEET_ROLES=roles.local.yml`
+in `.env` is now looked up in `config/`.
 
-npm is needed once, for two packages that read the config: `yaml` (parses `roles.yml`, `providers.yml`, `prices.yml`) and `zod` (checks every field and names the wrong one). `setup.sh` runs `npm ci`, which installs the exact versions in `package-lock.json` and refuses any package whose sha512 hash does not match the lockfile. Without setup: `npm ci --ignore-scripts` in this directory. `fleet.sh` stops with that instruction if the packages are missing.
+Requires tmux, node, npm and zsh with the `zsh/system` module (`bin/fleet.sh` is a zsh script and uses `zsystem flock`), on every platform, whatever your login shell is. `setup.sh` checks all four.
+
+npm is needed once, for two packages that read the config: `yaml` (parses `config/roles.yml`, `config/providers.yml`, `config/prices.yml`) and `zod` (checks every field and names the wrong one). `setup.sh` runs `npm ci`, which installs the exact versions in `package-lock.json` and refuses any package whose sha512 hash does not match the lockfile. Without setup: `npm ci --ignore-scripts` in this directory. `bin/fleet.sh` stops with that instruction if the packages are missing.
 
 The `fleet` function is added for zsh, bash and fish only. PowerShell is out of scope — tmux has no native Windows build; under WSL this works unchanged.
 
-Aliases and functions from `.zshrc` **do** work in tmux panes: `default-command` is empty, so tmux starts `/bin/zsh` as a login shell. They are missing in fleet panes: `fleet.sh` passes `sh -c '<command>'` to `new-window`/`split-window` as separate arguments, so tmux starts `sh` directly. A single command string would go to tmux's `default-shell` instead (zsh, or fish, which cannot parse the provider commands).
+Aliases and functions from `.zshrc` **do** work in tmux panes: `default-command` is empty, so tmux starts `/bin/zsh` as a login shell. They are missing in fleet panes: `bin/fleet.sh` passes `sh -c '<command>'` to `new-window`/`split-window` as separate arguments, so tmux starts `sh` directly. A single command string would go to tmux's `default-shell` instead (zsh, or fish, which cannot parse the provider commands).
 
 ## Fleet
 
@@ -128,14 +145,14 @@ A dying pane command makes tmux drop the whole window, so `set -e` aborts with n
 3. Pass `-c "$REPO"` to `new-window`/`split-window` — panes otherwise inherit the caller's cwd (wrong tree, fresh trust prompt).
 4. Roles go in pane-scoped user options, not pane titles — claude overwrites the title via OSC. `set -p @role X` + `pane-border-format '#{pane_index}: #{@role}'`.
 5. `-d` on `new-window`/`split-window` or it steals focus.
-6. `roles.mjs` hands `config.mjs`'s validated config to `fleet.sh` with fields separated by US (`0x1f`), not tab — tab is IFS whitespace, so zsh's `read` collapses runs of it. One empty field (a provider with no `tools_flag`) shifted every field after it, and `bin` came back as `devin.swe`.
+6. `src/config/roles.mjs` hands `src/config/config.mjs`'s validated config to `bin/fleet.sh` with fields separated by US (`0x1f`), not tab — tab is IFS whitespace, so zsh's `read` collapses runs of it. One empty field (a provider with no `tools_flag`) shifted every field after it, and `bin` came back as `devin.swe`.
 7. `${tpl%%\{x\}*}${v}${tpl#*\{x\}}` silently _duplicates_ the whole template when `{x}` is absent, so every placeholder substitution is guarded by a presence test.
 8. Every provider gates first use behind its own trust prompt, and they are not the same. Observed: codex asks to trust the directory **and then** to trust 4 changed hooks — two prompts before the pane is usable. Budget for that on a fresh `repo`.
 
 ## Peer messaging
 
 Works, between claude panes, 2026-09-15. `ListAgents` lists each peer under the role
-name, because `fleet.sh` passes `--name <ROLE>`; `SendMessage` then addresses a peer by
+name, because `bin/fleet.sh` passes `--name <ROLE>`; `SendMessage` then addresses a peer by
 that role name and the message arrives in the other pane. Observed: ORCHESTRATOR sent
 DEVELOPER a planted codename, DEVELOPER's pane showed `Message from @ORCHESTRATOR` with
 it, and the codename appears in DEVELOPER's own session log. Agent-initiated — no
@@ -154,8 +171,8 @@ then `tmux capture-pane -p -t <target>`, which a human or a script drives.
 
 If bd (Beads) installed, use it for all issue tracking. Run bd ready at the start of work to view top-priority unblocked tasks. |
 
-Roles are data in `roles.yml`; pane order = list order. `provider:` is one
-`<name>.<model>` from `providers.yml` — one value, one pane. Two testers on two
+Roles are data in `config/roles.yml`; pane order = list order. `provider:` is one
+`<name>.<model>` from `config/providers.yml` — one value, one pane. Two testers on two
 providers means two role entries.
 
 Caveats the table cannot show:
@@ -163,19 +180,19 @@ Caveats the table cannot show:
 - **Permissions are prompt-enforced.** `tools:` goes verbatim to the provider's `tools_flag`,
   which pre-approves and restricts nothing.
 - **`tools:` only reaches claude.** No other provider defines a `tools_flag`, so their panes
-  get the role brief and no pre-approved MCP list. `roles.mjs` drops the "tools pre-approved
+  get the role brief and no pre-approved MCP list. `src/config/roles.mjs` drops the "tools pre-approved
   for you" sentence for those roles rather than promising a list they will not have.
   Devin's `allowed_tools` is deliberately unwired: it gates tool _visibility_, so a role
   listing only `mcp__jira` would lose Read and Bash and sit there inert.
 - **`prompt_style` decides whether a pane wakes up idle.** Only `system` (claude,
   `--append-system-prompt`) installs the brief as a persona. `user` (codex, devin, gemini) has
   no such channel, so the brief is a first user turn — a request, not a persona — and
-  `roles.mjs` appends a stand-down line to keep the pane from starting work at spawn.
+  `src/config/roles.mjs` appends a stand-down line to keep the pane from starting work at spawn.
 - **A flag existing is not a channel working.** Devin's `--agent-config` accepts
   `system_instructions` and validates it strictly, then ignores it (v3000.3.27, checked in
   `-p` and in a live pane). Plant a codename and ask for it back before wiring a provider.
 - **ORCHESTRATOR must stay on claude.** Peer messaging is a Claude Code feature, so the
-  `peer:` text in `roles.yml` is provider-agnostic and `providers.yml` adds the per-provider
+  `peer:` text in `config/roles.yml` is provider-agnostic and `config/providers.yml` adds the per-provider
   sentence — naming `ListAgents` to codex or devin just invites a hallucinated tool call.
 
 ---
@@ -191,7 +208,7 @@ tmux list-panes -t '<sess>:fleet' -F '#{pane_index} #{@role} #{pane_current_comm
 tmux capture-pane -p -t '<sess>:fleet.0' | tail -40
 ```
 
-`FLEET_DRY_RUN=1 ./fleet.sh` prints each pane's composed command and spawns nothing — use it to
+`FLEET_DRY_RUN=1 ./bin/fleet.sh` prints each pane's composed command and spawns nothing — use it to
 check a provider's flags without paying for N sessions. It proves the command, not the behaviour.
 
 Prefer inspecting a real `fleet` window over reasoning about what the script should have done.
@@ -215,7 +232,7 @@ machine's tickets out of the JSONL — that is the one way to lose a ticket here
 
 Each pane is a full agent session: a 5-role fleet costs ~5x tokens and real CPU for as long
 as it lives. `user`-style panes (codex, devin, gemini) receive their brief as a real turn, so
-they cost tokens the moment they spawn, before you talk to them. Fleets in other tmux sessions keep running; `fleet.sh` only manages the current
+they cost tokens the moment they spawn, before you talk to them. Fleets in other tmux sessions keep running; `bin/fleet.sh` only manages the current
 session's window and prints the strays it found.
 
 ```sh
@@ -224,15 +241,15 @@ tmux kill-window -t '$43:fleet'    # teardown
 
 ## Do Not
 
-- Do not run `fleet` (or `fleet.sh`) unprompted — it spawns N billable agent sessions.
-- Do not edit `~/.tmux.conf`; it is a symlink to `tmux.conf` here.
+- Do not run `fleet` (or `bin/fleet.sh`) unprompted — it spawns N billable agent sessions.
+- Do not edit `~/.tmux.conf`; it is a symlink to `config/tmux.conf` here.
 - Do not touch the `# >>> tmux fleet >>>` managed block in the user's rc by hand — `setup.sh` owns it.
 
 ## Code Comments
 
 - Comment only what the code cannot say itself: a non-obvious "why", a bug being guarded, a trap.
 - 1–2 lines max. No essays, no restating the code, no changelog/ticket narration in code.
-- The existing comments in `fleet.sh` are the standard: each one records a silent failure mode.
+- The existing comments in `bin/fleet.sh` are the standard: each one records a silent failure mode.
 
 # Active listening — finding
 
@@ -337,7 +354,7 @@ not stars, not maturity.
 | -------------------------------------- | ------- | ---------------- | ------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- | ------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------- | ----------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------- | ------------------------------------------------- | ------------------------------------------------------------------- | --------------------------------------------------------- | --------------------------------------------------------------- |
 | **AWS CLI Agent Orchestrator (CAO)**   | **4.0** | ✅               | ✅ 9 CLIs (Kiro, Claude, Codex, Antigravity, Hermes, Kimi, Copilot, OpenCode, Cursor) | ~ supervisor + specialists                                                        | ✅ supervisor delegates                                             | ✅ "direct worker interaction, real-time steering" via HTTP API/PTY WebSocket — human↔worker confirmed, worker↔worker not | ✅ "roles, allowlists, provider enforcement"                           | ❓                                                                | ~ real-time steering is human-in-the-loop, not peer-to-peer                                                                   | ✅ persistent memory + "lessons → promoted instructions" loop          | ❓ no dedicated tracker found                     | ❓                                                                  | ✅ session-based isolation                                | ❓                                                              |
 | **Agent Teams AI** (777genius)         | **4.0** | ✅               | ✅ "75+ LLM providers", 200+ models                                                   | ✅ teams w/ distinct roles                                                        | ✅ kanban + high-level human commands                               | ✅ explicit: "message each other, and review each other's work"                                                           | ~ per-provider selection, not clearly per-role tool/permission         | ❓                                                                | ~ "review each other's work" implies feedback; timing (mid-task vs after) unconfirmed                                         | ❓                                                                     | ✅ kanban board                                   | ❓                                                                  | ❓                                                        | ❓                                                              |
-| **afox** (this repo)                   | **3.5** | ✅ 5 fixed panes | ✅ 6 providers incl. local ollama                                                     | ✅ 5 named roles                                                                  | ✅ ORCHESTRATOR role                                                | ❌ unverified —`ListAgents` returned "No reachable agents" every attempt; fallback is `tmux send-keys`                    | ✅`roles.yml`+`providers.yml`: provider, model, tools, prompt per role | ~ prompt-only ("stand-down line"), verified only for claude panes | ❌ not designed — pipeline is strictly sequential, a blocked stage waits rather than interrupting                             | ✅ Beads (internal) + Jira (external)                                  | ✅ Beads + Jira                                   | ❌                                                                  | ❌ by design — single writer, sequential tickets          | ❌ none — TESTER/REVIEWER report to ORCHESTRATOR, no auto-merge |
+| **afox** (this repo)                   | **3.5** | ✅ 5 fixed panes | ✅ 6 providers incl. local ollama                                                     | ✅ 5 named roles                                                                  | ✅ ORCHESTRATOR role                                                | ❌ unverified —`ListAgents` returned "No reachable agents" every attempt; fallback is `tmux send-keys`                    | ✅`config/roles.yml`+`config/providers.yml`: provider, model, tools, prompt per role | ~ prompt-only ("stand-down line"), verified only for claude panes | ❌ not designed — pipeline is strictly sequential, a blocked stage waits rather than interrupting                             | ✅ Beads (internal) + Jira (external)                                  | ✅ Beads + Jira                                   | ❌                                                                  | ❌ by design — single writer, sequential tickets          | ❌ none — TESTER/REVIEWER report to ORCHESTRATOR, no auto-merge |
 | **Microsoft Conductor**                | **3.5** | ✅               | ✅ Copilot SDK + Anthropic Agents SDK                                                 | ✅ agents/prompts/routing all in one YAML                                         | ✅ deterministic — a DAG decides what runs next, no LLM in the loop | ~ "agent-to-agent routing" is real but scripted, not free-form messaging                                                  | ✅ YAML per agent                                                      | n/a — deterministic routing sidesteps the idle-pane problem       | ❌ DAG execution is the opposite of an ad-hoc interrupt                                                                       | ❓                                                                     | ❌                                                | ~ routing burns zero tokens (design win), doesn't track agent spend | ❓                                                        | ~ human-in-the-loop gates, not CI                               |
 | **Dinesh7N/multi-agent-orchestration** | **3.5** | ✅               | ✅ Claude, Gemini, Codex                                                              | ✅ structured debate implies distinct stances                                     | ✅                                                                  | ✅ debate/consensus is direct agent-to-agent                                                                              | ❓                                                                     | ❓                                                                | ~ debate-to-consensus is the closest thing found to peer interrupt, but runs as a discrete phase, not a live pause-and-resume | ✅ Postgres-backed state                                               | ❌                                                | ❌                                                                  | ❓                                                        | ❓                                                              |
 | **Composio Agent Orchestrator**        | **3.0** | ✅               | ✅ agent-agnostic (Claude, Codex, Aider)                                              | ~ one supervisor role plans+spawns, not a named pipeline                          | ✅                                                                  | ❓                                                                                                                        | ✅ plugin-based: agent-, runtime-, tracker-agnostic                    | n/a                                                               | ~ fixes CI/review comments after the fact, not mid-task                                                                       | ❓                                                                     | ✅ GitHub/Linear                                  | ❓                                                                  | ✅ own worktree+branch+PR per agent                       | ✅ "autonomously handles CI fixes"                              |
@@ -431,7 +448,7 @@ that problem by construction.
 # afox — Functional Specs
 
 Requirements derived from the Specs (Columns) table in `COMPARISON.md`, cross-checked
-against afox's current implementation (`roles.yml`, `providers.yml`, `fleet.sh`,
+against afox's current implementation (`config/roles.yml`, `config/providers.yml`, `bin/fleet.sh`,
 `README.md`) and against what the competitive survey found solved, unsolved, or
 validated elsewhere. Twelve specs; `Score` is a derived metric from
 `COMPARISON.md`, not an independent requirement, so it is excluded here.
@@ -442,10 +459,10 @@ validated elsewhere. Twelve specs; `Score` is a derived metric from
 | 2   | Multi-provider        | Met — 6 providers incl. local ollama                                                | Keep                                          | —                                     |
 | 3   | Multi-role            | Met — 5 named roles                                                                 | Keep                                          | —                                     |
 | 4   | Orchestration         | Met — ORCHESTRATOR role                                                             | Keep                                          | —                                     |
-| 5   | Per-role config       | Met — `roles.yml` + `providers.yml`: provider, model, tools, prompt per role        | Keep                                          | —                                     |
+| 5   | Per-role config       | Met — `config/roles.yml` + `config/providers.yml`: provider, model, tools, prompt per role        | Keep                                          | —                                     |
 | 6   | Cross-session memory  | Met — Beads (internal) + Jira (external)                                            | Keep                                          | —                                     |
 | 7   | Issue tracking        | Met — Beads + Jira                                                                  | Keep                                          | —                                     |
-| 8   | Stand-down guaranteed | Met — `hold.sh` keeps user-style panes un-started until addressed                   | Keep                                          | —                                     |
+| 8   | Stand-down guaranteed | Met — `src/fleet/hold.sh` keeps user-style panes un-started until addressed                   | Keep                                          | —                                     |
 | 9   | Cost monitoring       | Not met                                                                             | Per-session token/spend tracking, budget stop | Medium — cheap, solved pattern exists |
 | 10  | Agent↔agent comms     | Met — `ListAgents`/`SendMessage` by role name, claude panes only                    | Keep                                          | —                                     |
 | 11  | Active listening      | Researched 2026-09-15 — works already between claude panes, see ACTIVE-LISTENING.md | No build                                      | —                                     |
@@ -462,7 +479,7 @@ source Specs table, not because a #12/#13 split was intended.)_
 **1. Multi-agent.** 5 fixed tmux panes, one per role. No competitor forced a
 rethink here.
 
-**2. Multi-provider.** 6 providers registered in `providers.yml`
+**2. Multi-provider.** 6 providers registered in `config/providers.yml`
 (claude, codex, devin, gemini, copilot via opencode, goose/ollama). Wider than
 most Category A pipelines found (CLITrigger: 3, Composio: 3 named). Narrower
 than Category B multiplexers (dmux: 11–12, AWS CAO: 9) — those tools don't
@@ -471,7 +488,7 @@ afox's binding of a **local** model (`goose.qwen3:8b`) as a peer role next to a
 hosted agent product (Devin) was not found anywhere else in the survey.
 
 **3. Multi-role.** 5 named roles (ORCHESTRATOR, ARCHITECT, DEVELOPER, TESTER,
-REVIEWER) in `roles.yml`. Matches the shape of AWS CAO, Agent Teams AI,
+REVIEWER) in `config/roles.yml`. Matches the shape of AWS CAO, Agent Teams AI,
 Microsoft Conductor, AgentsRoom, CLITrigger — this is the whole Category A
 axis and afox scores mid-pack on it (3.5/6) mainly because of specs 10 and 11
 below, not because the role model itself is thin.
@@ -480,8 +497,8 @@ below, not because the role model itself is thin.
 Comparable to every Category A tool; Category B tools (Claude Squad, dmux,
 Superset, etc.) don't have this at all — they're viewers, not orchestrators.
 
-**5. Per-role config.** `roles.yml` sets provider + model + tools + prompt per
-role; `providers.yml` defines what each provider accepts. This is one of
+**5. Per-role config.** `config/roles.yml` sets provider + model + tools + prompt per
+role; `config/providers.yml` defines what each provider accepts. This is one of
 afox's strongest specs relative to the field — only AWS CAO ("roles, allowlists,
 provider enforcement"), Composio (plugin-based, agent/runtime/tracker-agnostic),
 and Microsoft Conductor (YAML per agent) match it, and none of those three also
@@ -498,10 +515,10 @@ a durable internal ledger the way Beads does.
 ## Gaps and open questions — action needed
 
 **8. Stand-down guaranteed — Met 2026-09-14.**
-Option (b) of the two below: `fleet.sh` runs every `user`-style pane under
-`hold.sh`, which composes the provider command and does not execute it. The
+Option (b) of the two below: `bin/fleet.sh` runs every `user`-style pane under
+`src/fleet/hold.sh`, which composes the provider command and does not execute it. The
 provider process does not exist until the pane is addressed — Enter in the pane,
-or `./fleet.sh --release` — so there is no first turn to stand down from, and no
+or `./bin/fleet.sh --release` — so there is no first turn to stand down from, and no
 spend before it. After a blank-line release the stand-down line still follows the
 brief, as a second layer; a release with an assignment drops it. Option (a), a provider-side flag that blocks first-turn execution, was
 not pursued: it would have to be found and proven separately for codex, devin,
@@ -510,7 +527,7 @@ of a flag that validates and then does nothing.
 
 Observed: three consecutive fleet spawns with devin and codex panes held, plus a
 probe spawn covering gemini, copilot and goose. In every case the pane ran
-`hold.sh`, no provider process existed, and nothing was written. Releasing the
+`src/fleet/hold.sh`, no provider process existed, and nothing was written. Releasing the
 panes started devin and codex, which each answered with one line and stopped.
 
 **9. Cost monitoring — Medium priority, solved pattern available.**
@@ -524,7 +541,7 @@ CLI output, not a redesign. Lowest-effort, highest-certainty item on this list.
 Confirmed against a booted fleet. The earlier "No reachable agents" result was
 an addressing failure, not an absent channel: peers were reachable all along,
 but under auto-generated session names, so `SendMessage` to a role name could
-not resolve. `fleet.sh` now passes `--name <ROLE>` to claude, `ListAgents`
+not resolve. `bin/fleet.sh` now passes `--name <ROLE>` to claude, `ListAgents`
 lists peers by role, and `SendMessage` to "DEVELOPER" arrives.
 
 Observed: ORCHESTRATOR called `ListAgents` (DEVELOPER and ARCHITECT listed by

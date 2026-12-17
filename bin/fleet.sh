@@ -7,15 +7,16 @@
 # FLEET_DRY_RUN=1 prints the composed per-pane command and spawns nothing —
 # the only way to check a provider's flags without paying for N agent sessions.
 # FLEET_HOLD=user|all|off picks which panes start held (default user).
-# FLEET_ROLES=<file> picks a roles profile (default roles.yml).
+# FLEET_ROLES=<file> picks a roles profile (default config/roles.yml).
 # FLEET_BUDGET_USD caps spend per pane: warn at 80%, stop the pane's agent at 100%.
 
 set -e
 
-DIR="${0:A:h}"
+# The repo root: this script lives in bin/.
+DIR="${0:A:h:h}"
 WIN=fleet
-HOLD_SH="$DIR/hold.sh"
-COST_MJS="$DIR/cost.mjs"
+HOLD_SH="$DIR/src/fleet/hold.sh"
+COST_MJS="$DIR/src/cost/cost.mjs"
 # The manifest, the monitor's pidfile and its log live in a directory only this
 # user owns. Under fixed names in a shared /tmp, another user could create them
 # first, or as symlinks, and steer what gets overwritten or which pid is killed.
@@ -99,11 +100,11 @@ case "$HOLD_MODE" in
 esac
 
 need_node
-# A profile is just a different roles file. FLEET_ROLES takes a bare name next
-# to this script (roles.local.yml) or any path. Resolved after .env is sourced,
+# A profile is just a different roles file. FLEET_ROLES takes a bare name
+# in config/ (roles.local.yml) or any path. Resolved after .env is sourced,
 # so a machine can pick its default there instead of exporting it every time.
 ROLES_FILE="${FLEET_ROLES:-roles.yml}"
-[[ "$ROLES_FILE" == */* ]] || ROLES_FILE="$DIR/$ROLES_FILE"
+[[ "$ROLES_FILE" == */* ]] || ROLES_FILE="$DIR/config/$ROLES_FILE"
 [ -f "$ROLES_FILE" ] || { echo "missing $ROLES_FILE" >&2; exit 1 }
 
 # ~/.tmux.conf must symlink to this repo's tmux.conf (mouse on, prefix C-\).
@@ -113,8 +114,9 @@ ROLES_FILE="${FLEET_ROLES:-roles.yml}"
 # symlink (or absent): a real file there is the user's own config, not ours.
 TMUX_CONF="$HOME/.tmux.conf"
 if [ ! -e "$TMUX_CONF" ] || [ -L "$TMUX_CONF" ]; then
-  if [ "$(readlink "$TMUX_CONF" 2>/dev/null)" != "$DIR/tmux.conf" ]; then
-    ln -sfn "$DIR/tmux.conf" "$TMUX_CONF"
+  # Links made before tmux.conf moved to config/ still name the root copy: this re-points them too.
+  if [ "$(readlink "$TMUX_CONF" 2>/dev/null)" != "$DIR/config/tmux.conf" ]; then
+    ln -sfn "$DIR/config/tmux.conf" "$TMUX_CONF"
     tmux source-file "$TMUX_CONF" 2>/dev/null || true
   fi
 else
@@ -124,7 +126,7 @@ fi
 typeset -A CFG
 typeset -a NAMES PROMPTS TOOLS CMDS TOOLFLAGS BINS MODELS STYLES STANDDOWNS HELD SIDS PANES
 ROLES_RC=0
-ROLES_OUT="$(node "$DIR/roles.mjs" "$ROLES_FILE")" || ROLES_RC=$?
+ROLES_OUT="$(node "$DIR/src/config/roles.mjs" "$ROLES_FILE")" || ROLES_RC=$?
 # Killed by a signal (an INT before the traps below exist): there is no error above to point at.
 (( ROLES_RC <= 128 )) || exit $ROLES_RC
 # 2: roles.mjs has already named the bad field.
@@ -335,7 +337,7 @@ if [ -f "$PIDFILE" ]; then
 fi
 nohup node "$COST_MJS" watch "$MANIFEST" >"${MANIFEST%.json}.log" 2>&1 &
 echo $! > "$PIDFILE"
-echo "cost monitor: ./fleet.sh --cost   (log: ${MANIFEST%.json}.log)"
+echo "cost monitor: fleet --cost   (log: ${MANIFEST%.json}.log)"
 
 # Built with -d to avoid flicker, but the caller asked for it — so show it.
 tmux select-window -t "$NEW_WIN"

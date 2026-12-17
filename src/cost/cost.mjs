@@ -10,7 +10,7 @@ import { execFileSync } from 'node:child_process'
 import { homedir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { ConfigError, loadPrices } from './config.mjs'
+import { ConfigError, loadPrices } from '../config/config.mjs'
 
 const [mode, manifestPath] = process.argv.slice(2)
 if (!mode || !manifestPath) {
@@ -27,7 +27,7 @@ let manifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
 // as C:\C:\... and the monitor dies on a file that is plainly there.
 let prices
 try {
-  prices = loadPrices(join(dirname(fileURLToPath(import.meta.url)), 'prices.yml'))
+  prices = loadPrices(join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'config', 'prices.yml'))
 } catch (e) {
   if (!(e instanceof ConfigError)) throw e
   console.error(e.message)

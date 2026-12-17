@@ -31,7 +31,7 @@ roles:
   - name: ORCHESTRATOR
     prompt: |
       You own task breakdown, sequencing and delegation.
-      Run `node board.mjs` and show its output in full when you start.
+      Run `node bin/board.mjs` and show its output in full when you start.
       Do not write code. Report what is outstanding when asked.
 
   - name: ARCHITECT

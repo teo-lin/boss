@@ -28,7 +28,7 @@ case "$(uname -s)" in
     ;;
   *)
     echo "unsupported platform: $(uname -s)" >&2
-    echo "afox needs tmux and node; wire fleet.sh into your shell by hand." >&2
+    echo "afox needs tmux and node; wire bin/fleet.sh into your shell by hand." >&2
     exit 1
     ;;
 esac
