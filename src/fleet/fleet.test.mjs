@@ -123,7 +123,65 @@ test('the old root fleet.sh still runs, and re-points a ~/.tmux.conf link made b
   assert.equal(old.status, 0, old.stderr)
   assert.match(old.stdout, /src\/fleet\/hold\.sh/)
   assert.equal(mask(old.stdout), mask(dry(FLEET).stdout))
+  assert.equal(readlinkSync(link), join(ROOT, 'tmux.conf'), 'a dry run changed the link')
+  spawnSync(FLEET, ['nosuch', dir], { env: { ...env, HOME: home }, encoding: 'utf8', cwd: dir })
   assert.equal(readlinkSync(link), join(ROOT, 'config', 'tmux.conf'))
+})
+
+// 'nosuch' stops the launch at the session check, which runs after the ~/.tmux.conf step.
+const linkHome = (name, target) => {
+  const home = join(dir, name)
+  mkdirSync(home, { recursive: true })
+  if (target) symlinkSync(target, join(home, '.tmux.conf'))
+  return home
+}
+const launch = (home, extra = {}) => spawnSync(FLEET, ['nosuch', dir], { env: { ...env, HOME: home, ...extra }, encoding: 'utf8', cwd: dir })
+const OWN_CONF = join(ROOT, 'config', 'tmux.conf')
+
+test('~/.tmux.conf linked to another file is left alone, with a hint, on a launch and a dry run', () => {
+  const other = join(dir, 'dotfiles.tmux.conf')
+  writeFileSync(other, 'set -g mouse off\n')
+  const home = linkHome('elsewhere', other)
+  for (const extra of [{}, { FLEET_DRY_RUN: '1' }]) {
+    const r = launch(home, extra)
+    assert.equal(readlinkSync(join(home, '.tmux.conf')), other)
+    assert.match(r.stderr, /links to .*dotfiles\.tmux\.conf, not afox's; .*ln -sfn .*config\/tmux\.conf/)
+  }
+  assert.equal(readFileSync(other, 'utf8'), 'set -g mouse off\n')
+})
+
+test('an absent, dangling, old-root or own ~/.tmux.conf link is (re)pointed at config/tmux.conf', () => {
+  const cases = { absent: null, dangling: join(dir, 'gone', 'tmux.conf'), oldroot: join(ROOT, 'tmux.conf'), own: OWN_CONF }
+  for (const [name, target] of Object.entries(cases)) {
+    const home = linkHome(`re-${name}`, target)
+    const r = launch(home)
+    assert.equal(readlinkSync(join(home, '.tmux.conf')), OWN_CONF, name)
+    assert.doesNotMatch(r.stderr, /not afox's/, name)
+  }
+})
+
+test('a prompt that runs bin/board.mjs gets afox\'s absolute path, held or not', () => {
+  const b = join(dir, 'board')
+  mkdirSync(b, { recursive: true })
+  cpSync(join(dir, 'providers.yml'), join(b, 'providers.yml'))
+  writeFileSync(join(b, 'roles.yml'), `repo: ${dir}\nconfig_dir: /nonexistent\nprovider: sysbot\nroles:\n  - name: BOSS\n    prompt: |\n      Run \`node bin/board.mjs\` now.\n`)
+  for (const hold of ['off', 'all']) {
+    const r = spawnSync(FLEET, [], { env: { ...env, FLEET_DRY_RUN: '1', FLEET_HOLD: hold, FLEET_ROLES: join(b, 'roles.yml') }, encoding: 'utf8', cwd: dir })
+    assert.equal(r.status, 0, r.stderr)
+    assert.ok(r.stdout.includes(`\`node ${join(ROOT, 'bin', 'board.mjs')}\` now.`), r.stdout)
+  }
+})
+
+test('a dry run changes no ~/.tmux.conf link', () => {
+  const cases = { absent: null, dangling: join(dir, 'gone', 'tmux.conf'), oldroot: join(ROOT, 'tmux.conf') }
+  for (const [name, target] of Object.entries(cases)) {
+    const home = linkHome(`dry-${name}`, target)
+    const r = launch(home, { FLEET_DRY_RUN: '1', FLEET_HOLD: 'all' })
+    assert.equal(r.status, 0, r.stderr)
+    assert.match(r.stderr, /dry run: would link/, name)
+    if (target) assert.equal(readlinkSync(join(home, '.tmux.conf')), target, name)
+    else assert.ok(!existsSync(join(home, '.tmux.conf')), name)
+  }
 })
 
 test('a launch, --cost and --release by session name all find the same fleet', { skip: !hasTmux }, () => {

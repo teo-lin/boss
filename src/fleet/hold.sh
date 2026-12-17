@@ -12,7 +12,8 @@ printf '\033[1m[afox] %s is HELD\033[0m\n' "$role"
 printf 'The provider is not running yet: no turn, no tool call, no file write, no spend.\n'
 printf 'Press Enter to release it, or from anywhere:\n'
 printf "  tmux send-keys -t '%s' Enter\n" "$TMUX_PANE"
-printf '  fleet --release        # releases every held pane in this session\n\n'
+printf '  fleet --release        # releases every held pane in this session\n'
+printf '  %s/bin/fleet.sh --release   # the same, without the fleet shell function\n\n' "${0%/src/fleet/hold.sh}"
 
 # A blank line releases into stand-by; text is the first assignment, so the stand-down must not precede it.
 IFS= read -r first
