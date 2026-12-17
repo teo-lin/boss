@@ -18,11 +18,12 @@ test('with groups, a double-forked member of the worker\'s group, or of a found 
   assert.deepEqual(descendantsIn(table, 10, { groups: true }).map((d) => d.pid).sort(), [11, 20, 21])
 })
 
-test('orphans: same-user processes re-parented to PID 1 that started since the given time, minus known PIDs', () => {
+test('orphans: same-user processes re-parented to PID 1 that started since the given time, minus known PIDs and macOS system services', () => {
   const table = [
     '  50     1   501 Thu Dec 17 10:00:05 2026 sleep 600', '  51     1   501 Thu Dec 17 09:59:59 2026 older',
     '  52     1     0 Thu Dec 17 10:00:06 2026 root-owned', '  53    10   501 Thu Dec 17 10:00:06 2026 has-a-parent',
     '  54     1   501 Thu Dec 17 10:00:00 2026 same-second', '  55     1   501 Thu Dec 17 10:00:07 2026 known',
+    '  56     1   501 Thu Dec 17 10:00:07 2026 /System/Library/PrivateFrameworks/X.framework/XPCServices/Y', '  57     1   501 Thu Dec 17 10:00:07 2026 /usr/libexec/z',
   ].join('\n')
   const since = Date.parse('2026-12-17T10:00:00.700Z')
   assert.deepEqual(orphansIn(table, { since, uid: 501, skip: new Set([55]) }), [{ pid: 50, args: 'sleep 600' }, { pid: 54, args: 'same-second' }])

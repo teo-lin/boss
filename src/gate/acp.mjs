@@ -175,13 +175,13 @@ export function descendantsIn(table, pid, { groups = false } = {}) {
   return found
 }
 
-// Same-user processes re-parented to launchd or init that started at or after since (ms), as a double-forked child is. Reported, never stopped: nothing links them to the worker.
+// Same-user processes re-parented to launchd or init since `since` (ms), as a double-forked child is, minus macOS system services; reported, never stopped.
 export function orphansIn(table, { since, uid, skip = new Set() }) {
   const found = []
   const from = Math.floor(since / 1000) * 1000
   for (const line of String(table ?? '').split('\n')) {
     const m = line.trim().match(/^(\d+)\s+(\d+)\s+(\d+)\s+(\w{3} \w{3}\s+\d+ \d{2}:\d{2}:\d{2} \d{4})(?:\s+(.*))?$/)
-    if (!m || m[2] !== '1' || Number(m[3]) !== uid || skip.has(Number(m[1]))) continue
+    if (!m || m[2] !== '1' || Number(m[3]) !== uid || skip.has(Number(m[1])) || /^\/(System|usr\/libexec)\//.test(m[5] ?? '')) continue
     const t = Date.parse(`${m[4]} UTC`)
     if (Number.isFinite(t) && t >= from) found.push({ pid: Number(m[1]), args: m[5] ?? '' })
   }
@@ -207,7 +207,6 @@ export function openWorker({ command, cwd, killGraceMs = 2_000, onSpawn, beforeS
   let gone = null
   let session = null
   let turn = null
-  let turns = 0
   let stopping = null
   // pinned: Node holds the child's process handle until its exit is handled, and stopTree is synchronous, so the PID cannot be reused meanwhile.
   const signal = (sig) => { const left = stopProblems(stopTree(p.pid, sig, { pinned: true })); if (left) notStopped.push(left) }
@@ -219,7 +218,10 @@ export function openWorker({ command, cwd, killGraceMs = 2_000, onSpawn, beforeS
     pending.clear()
   }
   p.on('error', (e) => end(e.message))
-  p.on('exit', (code, sig) => end(`the worker exited (${sig ?? code}) before replying`))
+  p.on('exit', (code, sig) => {
+    if (!WINDOWS) signal('SIGKILL') // the group may outlive its leader; only here, before the PID can be reused
+    end(`the worker exited (${sig ?? code}) before replying`)
+  })
   p.stdin.on('error', () => {}) // a worker that already exited; the exit handler reports it
 
   const write = (msg) => { if (!gone) p.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...msg }) + '\n') }
@@ -259,17 +261,15 @@ export function openWorker({ command, cwd, killGraceMs = 2_000, onSpawn, beforeS
   // ACP: the client sends session/cancel; the agent ends the running session/prompt with stopReason "cancelled".
   async function cancel({ graceMs = 2_000 } = {}) {
     const t = turn
-    const s = t ? await session : null // a turn exists only once its session is open
-    let stopReason = null
-    if (t && s?.sessionId) {
-      write({ method: 'session/cancel', params: { sessionId: s.sessionId } })
-      let timer
-      const r = await Promise.race([t.reply, new Promise((res) => { timer = setTimeout(() => res(null), graceMs) })])
-      clearTimeout(timer)
-      stopReason = r?.result?.stopReason ?? null
-    }
+    if (!t) return { stopReason: null, acknowledged: false, idle: 'no turn is running; nothing was stopped' }
+    const s = await session // a turn exists only once its session is open
+    write({ method: 'session/cancel', params: { sessionId: s.sessionId } })
+    let timer
+    const r = await Promise.race([t.reply, new Promise((res) => { timer = setTimeout(() => res(null), graceMs) })])
+    clearTimeout(timer)
+    const stopReason = r?.result?.stopReason ?? null
     let children = {}
-    if (turns) { try { children = afterCancel?.() ?? {} } catch (e) { children = { afterCancelFailed: e.message } } }
+    try { children = afterCancel?.() ?? {} } catch (e) { children = { afterCancelFailed: e.message } }
     return { stopReason, acknowledged: stopReason === 'cancelled', ...children }
   }
 
@@ -289,7 +289,6 @@ export function openWorker({ command, cwd, killGraceMs = 2_000, onSpawn, beforeS
       if (typeof s === 'string') return { ...late(s), text: '' }
       if (s.lost) return s
       text = ''
-      turns++
       try { onTurn?.() } catch {}
       turn = { reply: request('session/prompt', { sessionId: s.sessionId, prompt: [{ type: 'text', text: message }] }) }
       const r = await Promise.race([turn.reply, interrupt])
@@ -309,9 +308,9 @@ export function openWorker({ command, cwd, killGraceMs = 2_000, onSpawn, beforeS
     return (stopping ??= new Promise((resolve) => {
       try { beforeStop?.() } catch {}
       const settle = () => resolve({ notStopped })
-      if (!running()) { if (p.pid && !WINDOWS) signal('SIGKILL'); return settle() }
+      if (!running()) return settle() // reaped: its group was killed in the exit handler, and the PID may be reused now
       const hard = setTimeout(() => signal('SIGKILL'), killGraceMs)
-      p.once('exit', () => { clearTimeout(hard); if (!WINDOWS) signal('SIGKILL'); settle() }) // the group may outlive its leader
+      p.once('exit', () => { clearTimeout(hard); settle() })
       p.stdin.end()
       signal('SIGTERM')
     }))

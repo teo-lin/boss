@@ -34,6 +34,7 @@
 //                           grandchild is re-parented to launchd or init; modes, comma-separated:
 //                           same-group (it stays in the agent's group) | new-session (setsid)
 //     --pid-file <file>     append one JSON line { kind, pid } per child started, and one for this agent
+//     --helper-at-session   start a long-running helper at session/new, as a harness starts its engine
 //     --slow-ms <ms>        before answering a prompt, wait this long (a cancel ends the wait)
 //     --log <file>          append every message in and out, for debugging
 //     --reply-extra <file>  JSON object { "<regex>": "<text>" }: the first regex that matches
@@ -71,6 +72,7 @@ const cfg = {
   doubleFork: opt('double-fork', '').split(',').filter(Boolean),
   pidFile: opt('pid-file', null),
   slowMs: Number(opt('slow-ms', 0)),
+  helperAtSession: flag('helper-at-session'),
   log: opt('log', null),
   replyExtra: opt('reply-extra', null) ? Object.entries(JSON.parse(readFileSync(opt('reply-extra'), 'utf8'))) : [],
   ticket: opt('ticket', null),
@@ -153,6 +155,12 @@ async function emitTail(sessionId, seq) {
 
 function startChildJob() {
   const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 10 * 60 * 1000)'], { detached: true, stdio: 'ignore' })
+  child.unref()
+  return child.pid
+}
+
+function startHelper() {
+  const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 600000)'], { stdio: 'ignore' })
   child.unref()
   return child.pid
 }
@@ -287,6 +295,7 @@ async function handle(msg) {
     case 'session/new': {
       const sessionId = `fake-${randomUUID()}`
       sessions[sessionId] = { cwd: params.cwd, history: [], cancelled: null }
+      if (cfg.helperAtSession) notePid('helper', startHelper())
       save()
       return respond(id, { sessionId })
     }

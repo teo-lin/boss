@@ -243,6 +243,7 @@ const startOf = (records) => records.findLast((r) => r.kind === 'start')
 const closedInBeads = (records) => records.some((r) => r.kind === 'action' && r.action === 'close' && r.ok === true)
 const lastClose = (records) => records.findLast((r) => r.kind === 'action' && r.action === 'close') // an intent last means a close was interrupted
 const lostBefore = (records, id) => records.some((r) => r.kind === 'action' && r.action === 'dispatch' && r.lost && r.assignment === id)
+const cancels = (records, id) => records.filter((r) => r.kind === 'action' && r.action === 'dispatch' && r.cancelled && r.assignment === id).length
 const rejections = (records, id) => records.filter((r) => r.kind === 'event' && r.event.type === 'report' && r.event.delivery === id && !r.ok).length
 
 export function load({ repo, ticket, bdArgs = [] }) {
@@ -487,7 +488,7 @@ export function startWorker(ctx, { agent, cwd = ctx.repo, assignment = null, kil
   }
 }
 
-// Only a lost worker, or one whose replies were rejected rejectLimit times, gets a successor (and counts toward the retry limit). A cancel (signal) is neither.
+// Only a lost worker, or one whose replies were rejected rejectLimit times or whose turns were cancelled cancelLimit times, gets a successor (and counts toward the retry limit).
 export async function dispatch({ repo, ticket, bdArgs = [], agent, timeoutMs, killGraceMs, cancelGraceMs, signal }) {
   const ctx = { repo, ticket, bdArgs }
   const { stopped: leftovers, refused, notStopped } = reap(ctx)
@@ -499,7 +500,7 @@ export async function dispatch({ repo, ticket, bdArgs = [], agent, timeoutMs, ki
   if (!need) return { outcome: 'closed', decision: state.decision, ...reaped, ...notStoppedOut() }
   if (need.blocked) return { outcome: 'blocked', reason: need.blocked, ...reaped, ...notStoppedOut() }
   const waiting = need.waitingOn[0]
-  const spent = waiting && (lostBefore(records, waiting) || rejections(records, waiting) >= (state.policy.rejectLimit ?? Infinity))
+  const spent = waiting && (lostBefore(records, waiting) || rejections(records, waiting) >= (state.policy.rejectLimit ?? Infinity) || cancels(records, waiting) >= (state.policy.cancelLimit ?? POLICY.cancelLimit))
   let s = state
   let a
   if (waiting && !spent) {
@@ -715,9 +716,9 @@ async function main(argv) {
   switch (o.command) {
     case 'start': return start({ ...ctx, branch: o.branch, criteria: o.criterion })
     case 'dispatch': {
-      // SIGINT or SIGTERM cancels the turn: session/cancel, then every process the worker started is stopped.
+      // SIGINT or SIGTERM cancels the turn; a repeat is ignored, so a second Ctrl-C cannot cut the cancel and stop short.
       const cancel = new AbortController()
-      for (const sig of ['SIGINT', 'SIGTERM']) process.once(sig, () => cancel.abort())
+      for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => cancel.abort())
       return dispatch({ ...ctx, agent: JSON.parse(o.agent), timeoutMs: o['timeout-ms'] ? Number(o['timeout-ms']) : undefined, signal: cancel.signal })
     }
     case 'edit': return record(ctx, { type: 'edit', revision: revisionOf(ctx.repo, o.revision) })
