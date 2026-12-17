@@ -9,7 +9,7 @@
 
 import { spawn, spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
-import { createServer } from 'node:net'
+import { connect, createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -43,15 +43,24 @@ export function gitEnvProblem(env = process.env) {
 // For a main().catch(): one line for a Refusal, the full error otherwise.
 export const reportError = (name, e) => console.error(e instanceof Refusal ? `${name}: ${e.message}` : e)
 
-function portFreeOn(port, host) {
+function bindFree(port) {
   return new Promise((resolve) => {
     const s = createServer()
     s.once('error', () => resolve(false))
-    s.listen(port, host, () => s.close(() => resolve(true)))
+    s.listen(port, '127.0.0.1', () => s.close(() => resolve(true)))
+  })
+}
+function answersConnect(port) {
+  return new Promise((resolve) => {
+    const c = connect({ port, host: '127.0.0.1', timeout: 1000 })
+    const done = (v) => { c.destroy(); resolve(v) }
+    c.once('connect', () => done(true))
+    c.once('error', () => done(false))
+    c.once('timeout', () => done(false))
   })
 }
 // A listener on 0.0.0.0 does not block a bind on 127.0.0.1, yet it can take the connections.
-const portFree = async (port) => (await portFreeOn(port, '127.0.0.1')) && portFreeOn(port, '0.0.0.0')
+const portFree = async (port) => (await bindFree(port)) && !(await answersConnect(port))
 
 export async function waitFor(what, fn, { timeout = 30000, every = 200 } = {}) {
   const end = Date.now() + timeout
@@ -93,7 +102,7 @@ export async function startKandev({ kandev, port, home: reuse = null, extraPath 
   const envProblem = gitEnvProblem()
   if (envProblem) throw new Refusal(envProblem)
   // Another server on the port would answer the startup checks in Kandev's place.
-  if (!(await portFree(port))) throw new Refusal(`port ${port} on 127.0.0.1 is already in use; pass a free --port`)
+  if (!(await portFree(port))) throw new Refusal(`port ${port} is already in use; pass a free --port`)
   // Kandev splits agent commands on spaces and refuses a home under a symlink (macOS /var).
   const home = reuse || mkdtempSync(join(realpathSync(tmpdir()), 'kq-')).replaceAll('\\', '/')
   if (/\s/.test(home + AGENT)) throw new Error(`paths must not contain spaces: ${home} ${AGENT}`)
@@ -131,6 +140,7 @@ export async function startKandev({ kandev, port, home: reuse = null, extraPath 
     stop()
     // Output can still arrive after 'exit'; wait briefly for the pipes so the log and tail are complete.
     if (proc.stdout.readable || proc.stderr.readable) await Promise.race([new Promise((r) => proc.once('close', r)), sleep(500)])
+    if (!WIN) await waitFor('kandev to stop', () => !groupAlive(), { timeout: 2000, every: 100 }).catch(() => stop('SIGKILL'))
     let logPath = logFile
     if (!reuse) {
       logPath = `${home}.log`
@@ -148,13 +158,14 @@ export async function startKandev({ kandev, port, home: reuse = null, extraPath 
     console.error(`kandev exited early with ${code}; log: ${logFile}`)
     process.exit(2)
   })
-  const stop = () => {
+  // Kandev's children stay in its process group after Kandev itself exits, so signal the group even then.
+  const stop = (signal = 'SIGTERM') => {
     stopping = true
-    if (proc.exitCode !== null) return
-    if (WIN) spawnSync('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { stdio: 'ignore' })
-    else try { process.kill(-proc.pid, 'SIGTERM') } catch {}
+    if (!WIN) try { process.kill(-proc.pid, signal) } catch {}
+    else if (proc.exitCode === null) spawnSync('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { stdio: 'ignore' })
   }
-  process.on('exit', stop)
+  const groupAlive = () => { try { process.kill(-proc.pid, 0); return true } catch (e) { return e.code === 'EPERM' } }
+  process.on('exit', () => stop())
   if (!reuse) process.on('SIGINT', () => process.exit(130))
 
   const base = `http://127.0.0.1:${port}`

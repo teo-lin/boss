@@ -379,7 +379,7 @@ async function main() {
     const busyAll = createNetServer()
     await new Promise((r) => busyAll.listen(port, '0.0.0.0', r))
     const busyAllErr = await refusedBy({}).finally(() => new Promise((r) => busyAll.close(r)))
-    const busyRe = /^Refusal: port \d+ on 127\.0\.0\.1 is already in use/
+    const busyRe = /^Refusal: port \d+ is already in use/
     const refOk = /^Refusal: GIT_DIR set/.test(gitEnvErr) && busyRe.test(busyErr) && busyRe.test(busyAllErr)
     ok &&= refOk
     log(`${refOk ? 'PASS' : 'FAIL'} self-test refusals: ${gitEnvErr} | ${busyErr} | 0.0.0.0: ${busyAllErr}`)
@@ -417,6 +417,23 @@ async function main() {
     if (silentLog) rmSync(silentLog, { force: true })
     ok &&= silentOk
     log(`${silentOk ? 'PASS' : 'FAIL'} self-test silent-listener: exit ${silent.status} after ${silentMs} ms, stopped ${silentStopped}, ${JSON.stringify(silent.stderr.trim())}`)
+    // A Kandev and a child that ignore SIGTERM, on a start timeout and after an early exit: none may outlive the failed start.
+    const stubborn = []
+    for (const [name, end] of [['stubborn-hang', 'while :; do sleep 1; done'], ['stubborn-exit', 'exit 1']]) {
+      const pids = join(fakes, `${name}.pids`)
+      writeFileSync(join(fakes, name), `#!/bin/sh\ntrap '' TERM\n'${process.execPath}' -e "process.on('SIGTERM', () => {}); setInterval(() => {}, 60000)" &\necho "$$ $!" > '${pids}'\n${end}\n`)
+      chmodSync(join(fakes, name), 0o755)
+      const err = await refusedBy({ kandev: join(fakes, name), startTimeout: 3000 })
+      const [pid, child] = existsSync(pids) ? readFileSync(pids, 'utf8').trim().split(' ').map(Number) : [0, 0]
+      const gone = await waitFor(`${name} to be gone`, () => !isAlive(pid) && !isAlive(child), { timeout: 3000, every: 100 }).catch(() => false)
+      for (const p of [pid, child]) if (isAlive(p)) process.kill(p, 'SIGKILL')
+      const errLog = err.match(/log: (\S+\.log)/)?.[1]
+      if (errLog?.includes('/kq-')) rmSync(errLog, { force: true })
+      stubborn.push(`${name} ${!!pid && !!child && gone && /^Refusal: kandev /.test(err)}`)
+    }
+    const stubbornOk = stubborn.every((s) => s.endsWith('true'))
+    ok &&= stubbornOk
+    log(`${stubbornOk ? 'PASS' : 'FAIL'} self-test stubborn-stop: ${stubborn.join(', ')}`)
     log(`${exitGone ? 'PASS' : 'FAIL'} self-test exits-at-once: temporary home ${exitHome} removed ${exitGone} (${String(exitErr).split('\n')[0]})`)
     // Offline: an unparseable half line after the cancel is a warning; the verdict stays NOT SEEN.
     const hw = join(outDir, 'half-line', 'wire')
