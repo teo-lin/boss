@@ -313,7 +313,7 @@ export function openWorker({ command, cwd, killGraceMs = 2_000, onSpawn, beforeS
     const late = (why) => (why === 'timeout' ? { lost: `no reply within ${timeoutMs} ms` } : { cancelled: true })
     try {
       const s = await Promise.race([open(), interrupt])
-      if (typeof s === 'string') return { ...late(s), text: '' }
+      if (typeof s === 'string') return { ...late(s), beforeTurn: true, text: '' }
       if (s.lost) return s
       text = ''
       try { onTurn?.() } catch {}

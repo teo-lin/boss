@@ -9,7 +9,7 @@ import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirS
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { startedAt } from './acp.mjs'
+import { openWorker, startedAt } from './acp.mjs'
 import { POLICY } from './gate.mjs'
 import { anchor, brief, close, confirmAnchor, dispatch, load, logPath, logSession, merge, namedSession, parseReply, reap, record, reopen, start, startWorker, status } from './service.mjs'
 
@@ -639,6 +639,44 @@ test('a cancel that leaves only a maybeEscaped process keeps the worker: the lis
     await w.stop()
     for (const n of noted(file).filter((n) => n.kind === 'double-fork new-session')) try { process.kill(n.pid, 'SIGKILL') } catch {}
   }
+})
+
+test('a cancel that left notStopped processes, with no maybeEscaped, retires the worker', { skip }, async () => {
+  const w = openWorker({ command: [process.execPath, FAKE, '--slow-ms', '60000'], cwd: root, afterCancel: () => ({ stopped: [], notStopped: [{ pid: 1, problem: 'not stopped' }] }) })
+  try {
+    const turn = w.prompt('a long task', { timeoutMs: 60_000 })
+    await pause(1_000)
+    const c = await w.cancel()
+    assert.equal(c.acknowledged, true)
+    assert.equal(c.maybeEscaped, undefined)
+    assert.equal(c.reusable, false)
+    assert.match(c.retired, /could not stop/)
+    await turn
+    await assert.rejects(w.prompt('NONCE-NEXT3 answer this one', { timeoutMs: 10_000 }), /must not take another turn/)
+  } finally {
+    await w.stop()
+  }
+})
+
+test('a signal during the ACP handshake ends the dispatch before the turn: the worker is stopped, and no cancel is logged or counted (POSIX)', posixOnly, async () => {
+  const p = project('cancel-handshake')
+  begin(p)
+  const r1 = p.commit()
+  const file = join(root, 'cancel-handshake.jsonl')
+  const stop = new AbortController()
+  const running = dispatch({ ...ctx(p), agent: [process.execPath, FAKE, '--delay-ready', '30000', '--pid-file', file], timeoutMs: 60_000, signal: stop.signal })
+  await until(() => pidOf(file, 'agent'), 20_000, 'the worker')
+  stop.abort()
+  const r = await running
+  assert.equal(r.outcome, 'cancelled')
+  assert.equal(r.beforeTurn, true)
+  assert.ok(r.assignment)
+  assert.equal(r.cancel, undefined)
+  await until(() => live([pidOf(file, 'agent')]).length === 0, 5_000, 'the worker to stop')
+  assert.equal(logged(p, 'dispatch').length, 0)
+  const again = await dispatch({ ...ctx(p), agent: worker(handoff(r1)), timeoutMs: 10_000 })
+  assert.equal(again.outcome, 'applied', again.reason)
+  assert.equal(again.assignment, r.assignment)
 })
 
 test('a signal before the turn, during the lock wait, creates no assignment and starts no worker, so it is no cancel (POSIX)', posixOnly, async () => {

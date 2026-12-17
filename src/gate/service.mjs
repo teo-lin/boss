@@ -160,14 +160,14 @@ function takeOver(path, text, mine) {
   }
 }
 
-function lock(file) {
+function lock(file, until = Date.now() + 30_000) {
   const path = `${file}.lock`
   const mine = `${self().pid} ${self().started ?? ''}`.trim()
   const unlock = () => { try { if (readFileSync(path, 'utf8') === mine) unlinkSync(path) } catch {} }
   let holder = { pid: null }
   let text
   let checked = null
-  for (let i = 0; i < 600; i++) {
+  for (let first = true; first || Date.now() < until; first = false) {
     try {
       const fd = openSync(path, 'wx')
       writeSync(fd, mine)
@@ -198,10 +198,10 @@ function reopenInterrupted(repo, bdArgs, records) {
 }
 
 // fn runs under the lock; a line after the anchored head blocks every write but `anchor`, so none is anchored unexamined.
-function withLog({ repo, ticket, bdArgs = [] }, fn, { allowUnanchored = false } = {}) {
+function withLog({ repo, ticket, bdArgs = [], lockUntil }, fn, { allowUnanchored = false } = {}) {
   const file = logPath(repo, ticket)
   mkdirSync(dirname(file), { recursive: true })
-  const { unlock, takenFrom } = lock(file)
+  const { unlock, takenFrom } = lock(file, lockUntil)
   try {
     const records = readLog(file)
     const unanchored = checkAnchor(records, readAnchor(repo, bdArgs, ticket), file)
@@ -541,9 +541,9 @@ const deliveredBefore = (records, id) => records.some((r) => (r.kind === 'action
 const tick = (ms) => new Promise((res) => setTimeout(res, ms))
 
 // The lock wait and the reap are synchronous, so a SIGINT handler runs only at a yield: wait here, where it can.
-async function abortedBeforeTurn(ctx, signal) {
+async function abortedBeforeTurn(ctx, signal, until) {
   const file = logPath(ctx.repo, ctx.ticket)
-  for (let i = 0, live = true; i < 600 && live && !signal?.aborted; i++) {
+  for (let i = 0, live = true; Date.now() < until && live && !signal?.aborted; i++) {
     if (i % 20 === 0) live = lockedByLiveProcess(file)
     else live = existsSync(`${file}.lock`)
     if (live) await tick(50)
@@ -558,22 +558,23 @@ export async function dispatch({ repo, ticket, bdArgs = [], agent, timeoutMs, ki
   const { stopped: leftovers, refused, notStopped } = reap(ctx)
   const reaped = { leftovers, ...(refused.length ? { refusedWorkerFiles: refused } : {}) }
   const notStoppedOut = () => (notStopped.length ? { notStopped } : {})
+  const pre = { ...ctx, lockUntil: Date.now() + 30_000 } // one deadline for the wait below and the lock of the assignment line
+  if (await abortedBeforeTurn(ctx, signal, pre.lockUntil)) return { outcome: 'cancelled', beforeTurn: true, ...reaped, ...notStoppedOut() }
   let loaded = load(ctx)
-  if (lastClose(loaded.records)?.intent === true) { withLog(ctx, () => {}); loaded = load(ctx) } // re-opens a gate an interrupted close resolved
+  if (lastClose(loaded.records)?.intent === true) { withLog(pre, () => {}); loaded = load(ctx) } // re-opens a gate an interrupted close resolved
   const { records, state } = loaded
   const anchored = anchoredRecords(loaded)
   const need = needs(state)
   if (!need) return { outcome: 'closed', decision: state.decision, ...reaped, ...notStoppedOut() }
   if (need.blocked) return { outcome: 'blocked', reason: need.blocked, ...reaped, ...notStoppedOut() }
   const waiting = need.waitingOn[0]
-  if (await abortedBeforeTurn(ctx, signal)) return { outcome: 'cancelled', beforeTurn: true, ...reaped, ...notStoppedOut() }
   const spent = waiting && (lostBefore(records, waiting) || rejections(records, waiting) >= (state.policy.rejectLimit ?? Infinity) || cancels(records, waiting) >= (state.policy.cancelLimit ?? POLICY.cancelLimit))
   let s = state
   let a
   if (waiting && !spent) {
     a = state.assignments[waiting]
     if (deliveredBefore(anchored, waiting)) {
-      const r = record(ctx, { type: 'redeliver', assignmentId: waiting, nonce: token('NONCE') })
+      const r = record(pre, { type: 'redeliver', assignmentId: waiting, nonce: token('NONCE') })
       if (!r.ok) return { outcome: 'rejected', reason: r.reason, ...reaped, ...notStoppedOut() }
       s = r.state
       a = r.assignment
@@ -582,18 +583,19 @@ export async function dispatch({ repo, ticket, bdArgs = [], agent, timeoutMs, ki
     const assignmentId = token('ASG')
     const nonce = token('NONCE')
     const r = waiting
-      ? record(ctx, { type: 'reassign', assignmentId: waiting, newAssignmentId: assignmentId, nonce })
-      : record(ctx, { type: 'assign', role: need.role, requestId: `${need.stage}:c${need.cycle}:${need.revision ?? 'none'}:e${state.events.length}`, assignmentId, nonce })
+      ? record(pre, { type: 'reassign', assignmentId: waiting, newAssignmentId: assignmentId, nonce })
+      : record(pre, { type: 'assign', role: need.role, requestId: `${need.stage}:c${need.cycle}:${need.revision ?? 'none'}:e${state.events.length}`, assignmentId, nonce })
     if (!r.ok) return { outcome: 'rejected', reason: r.reason, ...reaped, ...notStoppedOut() }
     if (r.blocked) return { outcome: 'blocked', reason: r.state.blocked.reason, ...reaped, ...notStoppedOut() }
     s = r.state
     a = r.assignment
   }
-  await new Promise((res) => setImmediate(res))
-  if (signal?.aborted) return { outcome: 'cancelled', beforeTurn: true, assignment: a.id, ...reaped, ...notStoppedOut() } // no worker, so no cancel to count
   // A new owner after a loss also gets a new session: the old one may be what failed (it repeated a rejected reply).
   const named = namedSession(ctx, a.role, { agent, cwd: repo }, anchored)
   if (a.supersedes && !anchored.some((r) => r.kind === 'action' && r.action === 'session' && r.assignment === a.id)) named.resume = null
+  await new Promise((res) => setImmediate(res))
+  const notStarted = { outcome: 'cancelled', beforeTurn: true, assignment: a.id } // no prompt was sent, so no cancel to count
+  if (signal?.aborted) return { ...notStarted, ...reaped, ...notStoppedOut() }
   let opened = null
   const onSession = (info) => { opened = info; logSession(ctx, a.role, named, info, { assignment: a.id, pid: worker.pid }) }
   // One process per assignment; the next one resumes the role's session in a new process, so a cancelled or retired process is never reused.
@@ -611,6 +613,7 @@ export async function dispatch({ repo, ticket, bdArgs = [], agent, timeoutMs, ki
   const { notStopped: cancelLeft = [], ...cancelled } = reply.cancel ?? {}
   notStopped.push(...cancelLeft)
   const cancel = reply.cancel ? { cancel: cancelled } : {}
+  if (reply.cancelled && reply.beforeTurn) return { ...notStarted, ...session, ...escaped, ...reaped, ...notStoppedOut() }
   if (reply.cancelled) {
     withLog(ctx, ({ append }) => append({ kind: 'action', action: 'dispatch', ok: false, cancelled: true, assignment: a.id, stopReason: reply.cancel?.stopReason ?? null }))
     return { outcome: 'cancelled', assignment: a.id, nonce: a.nonce, ...session, ...cancel, ...escaped, ...reaped, ...notStoppedOut() }
