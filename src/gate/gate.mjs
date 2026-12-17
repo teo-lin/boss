@@ -158,6 +158,19 @@ const HANDLERS = {
     return { ok: true, assignment: a }
   },
 
+  // { assignmentId, nonce }: the same work again under a new nonce, so a late reply to an earlier delivery no longer matches.
+  redeliver(s, e) {
+    const a = s.assignments[e.assignmentId]
+    if (!a) return reject(s, e, `unknown assignment ${e.assignmentId}`)
+    if (a.status !== 'open') return reject(s, e, `assignment ${a.id} is ${a.status}`)
+    if (!text(e.nonce)) return reject(s, e, 'nonce is required')
+    const used = Object.values(s.assignments).some((b) => b.nonce === e.nonce || b.earlierNonces?.includes(e.nonce))
+    if (used) return reject(s, e, `nonce ${e.nonce} was already used`)
+    a.earlierNonces = [...(a.earlierNonces ?? []), a.nonce]
+    a.nonce = e.nonce
+    return { ok: true, assignment: a }
+  },
+
   // { revision }: the working tree moved off the candidate outside a handoff. Evidence
   // in progress no longer describes the code, so the stage is abandoned. Under the
   // default snapshot isolation the coordinator never sends this. ARCHITECT's decision

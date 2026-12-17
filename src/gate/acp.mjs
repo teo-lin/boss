@@ -194,8 +194,14 @@ export function orphans(since, skip = new Set(), windows = WINDOWS) {
   return orphansIn(r.stdout, { since, uid: process.getuid(), skip: new Set([process.pid, ...skip]) })
 }
 
-// One ACP worker: a cancelled turn leaves it running for the next turn; stop() ends it and its group. afterCancel runs once a cancelled turn ended or its grace ran out.
-export function openWorker({ command, cwd, killGraceMs = 2_000, onSpawn, beforeStop, onTurn, afterCancel }) {
+// session/resume does not replay the history; session/load does, and the replay is dropped as text outside a turn.
+export function resumeMethod(init) {
+  const caps = init?.result?.agentCapabilities ?? {}
+  return caps.sessionCapabilities?.resume ? 'session/resume' : caps.loadSession ? 'session/load' : null
+}
+
+// One ACP worker: a cancelled turn leaves it running for the next turn, unless the cancel was not acknowledged or afterCancel asks for a restart; stop() ends it and its group.
+export function openWorker({ command, cwd, killGraceMs = 2_000, onSpawn, beforeStop, onTurn, afterCancel, resume = null, onSession }) {
   const [cmd, ...args] = command
   const p = spawn(cmd, args, { cwd, stdio: ['pipe', 'pipe', 'ignore'], detached: !WINDOWS })
   if (p.pid) onSpawn?.(p.pid) // a throw here reaches the caller; onSpawn stops the worker first
@@ -208,6 +214,9 @@ export function openWorker({ command, cwd, killGraceMs = 2_000, onSpawn, beforeS
   let session = null
   let turn = null
   let stopping = null
+  let collecting = null // the session whose turn is running; text outside a turn is never a reply
+  let dropped = 0
+  let retired = null
   // pinned: Node holds the child's process handle until its exit is handled, and stopTree is synchronous, so the PID cannot be reused meanwhile.
   const signal = (sig) => { const left = stopProblems(stopTree(p.pid, sig, { pinned: true })); if (left) notStopped.push(left) }
   const running = () => Boolean(p.pid) && p.exitCode === null && p.signalCode === null
@@ -246,17 +255,31 @@ export function openWorker({ command, cwd, killGraceMs = 2_000, onSpawn, beforeS
         const no = m.params?.options?.find((o) => String(o.kind).startsWith('reject')) // unattended: decline, never grant
         write({ id: m.id, result: { outcome: no ? { outcome: 'selected', optionId: no.optionId } : { outcome: 'cancelled' } } })
       }
-      else if (m.method === 'session/update' && m.params?.update?.sessionUpdate === 'agent_message_chunk') text += m.params.update.content?.text ?? ''
+      else if (m.method === 'session/update' && m.params?.update?.sessionUpdate === 'agent_message_chunk') {
+        if (collecting && m.params.sessionId === collecting) text += m.params.update.content?.text ?? ''
+        else dropped++
+      }
     }
   })
 
   const open = () => (session ??= (async () => {
     const init = await request('initialize', { protocolVersion: 1, clientCapabilities: {} })
     if (init.error) return { lost: gone ?? `initialize failed: ${init.error.message}` }
+    let resumeFailed = null
+    if (resume?.sessionId) {
+      const method = resumeMethod(init)
+      if (method) {
+        const r = await request(method, { sessionId: resume.sessionId, cwd, mcpServers: [] })
+        if (gone) return { lost: gone }
+        if (!r.error) return opened({ sessionId: resume.sessionId, method })
+        resumeFailed = `${method} failed: ${r.error.message}`
+      } else resumeFailed = 'the agent advertises neither session/resume nor session/load'
+    }
     const s = await request('session/new', { cwd, mcpServers: [] })
     if (s.error) return { lost: gone ?? `session/new failed: ${s.error.message}` }
-    return { sessionId: s.result.sessionId }
+    return opened({ sessionId: s.result.sessionId, method: 'session/new', ...(resumeFailed ? { resumeFailed, previous: resume.sessionId } : {}) })
   })())
+  const opened = (info) => { onSession?.(info); return info }
 
   // ACP: the client sends session/cancel; the agent ends the running session/prompt with stopReason "cancelled".
   async function cancel({ graceMs = 2_000 } = {}) {
@@ -269,11 +292,14 @@ export function openWorker({ command, cwd, killGraceMs = 2_000, onSpawn, beforeS
     clearTimeout(timer)
     const stopReason = r?.result?.stopReason ?? null
     let children = {}
-    try { children = afterCancel?.() ?? {} } catch (e) { children = { afterCancelFailed: e.message } }
-    return { stopReason, acknowledged: stopReason === 'cancelled', ...children }
+    try { children = afterCancel?.() ?? {} } catch (e) { children = { afterCancelFailed: e.message, restart: 'the processes the turn started could not be checked' } }
+    if (stopReason !== 'cancelled') retired ??= 'its cancel was not acknowledged, so the turn may still be running'
+    else if (children.restart) retired ??= children.restart
+    return { stopReason, acknowledged: stopReason === 'cancelled', ...children, ...(retired ? { reusable: false, retired } : { reusable: true }) }
   }
 
   async function prompt(message, { timeoutMs = 120_000, signal: abort, cancelGraceMs = 2_000 } = {}) {
+    if (retired) throw new Error(`this worker must not take another turn: ${retired}; stop it, start a new one and resume the session`)
     if (turn) throw new Error('a turn is already running on this worker')
     let timer
     let onAbort
@@ -290,6 +316,7 @@ export function openWorker({ command, cwd, killGraceMs = 2_000, onSpawn, beforeS
       if (s.lost) return s
       text = ''
       try { onTurn?.() } catch {}
+      collecting = s.sessionId
       turn = { reply: request('session/prompt', { sessionId: s.sessionId, prompt: [{ type: 'text', text: message }] }) }
       const r = await Promise.race([turn.reply, interrupt])
       if (typeof r === 'string') {
@@ -301,6 +328,7 @@ export function openWorker({ command, cwd, killGraceMs = 2_000, onSpawn, beforeS
       clearTimeout(timer)
       abort?.removeEventListener('abort', onAbort)
       turn = null
+      collecting = null
     }
   }
 
@@ -316,7 +344,7 @@ export function openWorker({ command, cwd, killGraceMs = 2_000, onSpawn, beforeS
     }))
   }
 
-  return { pid: p.pid, running, prompt, cancel, stop }
+  return { pid: p.pid, running, prompt, cancel, stop, reusable: () => !retired, dropped: () => dropped }
 }
 
 export async function askOnce({ command, cwd, prompt, timeoutMs = 120_000, killGraceMs = 2_000, onSpawn, beforeStop }) {

@@ -7,7 +7,7 @@
 // a test can check mechanically which turn a runtime filed it under. Prompts are
 // numbered across all sessions in one --state file, so a runtime that quietly opens a
 // new native session on "resume" cannot make the second prompt look like the first.
-// Sessions are persisted to --state, so session/load works across a process restart.
+// Sessions are persisted to --state, so session/load (and session/resume with --resume) works across a process restart.
 //
 //   node qualify/fake-acp-agent.mjs [options]
 //     --state <file>        persist sessions (default: memory only)
@@ -25,6 +25,11 @@
 //                           than it sent, as one that saves the whole generated message does)
 //     --stale-answer        after a cancel, answer the cancelled prompt instead of the new one
 //                           (what a model that lost track of the conversation does)
+//     --answer-first        answer the session's first prompt that has a nonce, not this one
+//                           (a stale reply to an earlier assignment in a resumed session)
+//     --resume              advertise and serve session/resume (no history replay)
+//     --no-load             do not advertise session/load
+//     --ignore-cancel       ignore session/cancel: the turn runs on, so the cancel is never acknowledged
 //     --permission          ask session/request_permission before every reply
 //     --delay-ready <ms>    wait before answering initialize
 //     --exit-after-accept   exit as soon as a prompt arrives (disconnect after acceptance)
@@ -40,6 +45,8 @@
 //     --reply-extra <file>  JSON object { "<regex>": "<text>" }: the first regex that matches
 //                           the prompt appends its text after the nonce line
 //     --ticket <id>         the ticket ID to echo in the nonce line (default: any T-n)
+//     --flags-file <file>   JSON array of more options, read at start: a test changes them between
+//                           processes while the command line, and so the harness's identity, stays the same
 //
 // A prompt containing NONCE-xxxx (and optionally ASG-xxxx, the ticket and REV-hash) gets a
 // one-line reply with those tokens, like a well-behaved worker. Anything else gets a long tagged reply.
@@ -48,7 +55,9 @@ import { spawn } from 'node:child_process'
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 
-const argv = process.argv.slice(2)
+const given = process.argv.slice(2)
+const flagsFile = given.includes('--flags-file') ? given[given.indexOf('--flags-file') + 1] : null
+const argv = flagsFile && existsSync(flagsFile) ? [...given, ...JSON.parse(readFileSync(flagsFile, 'utf8'))] : given
 const flag = (name) => argv.includes(`--${name}`)
 const opt = (name, dflt) => {
   const i = argv.indexOf(`--${name}`)
@@ -64,6 +73,10 @@ const cfg = {
   tailUnsaved: flag('tail-unsaved'),
   persistUnsent: flag('persist-unsent'),
   staleAnswer: flag('stale-answer'),
+  answerFirst: flag('answer-first'),
+  resume: flag('resume'),
+  load: !flag('no-load'),
+  ignoreCancel: flag('ignore-cancel'),
   permission: flag('permission'),
   delayReady: Number(opt('delay-ready', 0)),
   exitAfterAccept: flag('exit-after-accept'),
@@ -229,7 +242,8 @@ async function handlePrompt(id, { sessionId, prompt }) {
   for (const mode of cfg.doubleFork) notePid(`double-fork ${mode}`, await doubleFork(mode === 'new-session'))
   for (const t0 = Date.now(); Date.now() - t0 < cfg.slowMs && !turn.cancelled;) await sleep(50)
 
-  const answerTo = cfg.staleAnswer && s.cancelled ? s.cancelled : { seq: turn.seq, text }
+  const first = cfg.answerFirst ? s.history.find((h) => h.role === 'user' && /NONCE-[A-Z0-9]+/.test(h.text)) : null
+  const answerTo = first ?? (cfg.staleAnswer && s.cancelled ? s.cancelled : { seq: turn.seq, text })
   const nonce = answerTo.text.match(/NONCE-[A-Z0-9]+/)
   if (nonce && !turn.cancelled) {
     const ticketRe = cfg.ticket ? new RegExp(`\\b${cfg.ticket.replace(/[^A-Za-z0-9]/g, '\\$&')}\\b`) : /\bT-\d+\b/
@@ -281,7 +295,8 @@ async function handle(msg) {
       return respond(id, {
         protocolVersion: 1,
         agentCapabilities: {
-          loadSession: true,
+          loadSession: cfg.load,
+          ...(cfg.resume ? { sessionCapabilities: { resume: {} } } : {}),
           promptCapabilities: { image: false, audio: false, embeddedContext: false },
           // Claimed so runtimes that inject their own MCP server (Kandev does) will start
           // a session; the servers in session/new are accepted and never contacted.
@@ -310,11 +325,17 @@ async function handle(msg) {
       }
       return respond(id, {})
     }
+    case 'session/resume': {
+      if (!cfg.resume) return fail(id, -32601, 'method not found: session/resume')
+      const s = (sessions[params.sessionId] ??= readStore().sessions[params.sessionId])
+      if (!s) return fail(id, -32602, `unknown session ${params.sessionId}`)
+      return respond(id, {})
+    }
     case 'session/prompt':
       return handlePrompt(id, params)
     case 'session/cancel': {
       const turn = active.get(params.sessionId)
-      if (turn) turn.cancelled = true
+      if (turn && !cfg.ignoreCancel) turn.cancelled = true
       return
     }
     case 'session/set_mode':

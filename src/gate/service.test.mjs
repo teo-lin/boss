@@ -11,7 +11,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { startedAt } from './acp.mjs'
 import { POLICY } from './gate.mjs'
-import { anchor, brief, close, confirmAnchor, dispatch, load, logPath, merge, parseReply, reap, record, reopen, start, startWorker, status } from './service.mjs'
+import { anchor, brief, close, confirmAnchor, dispatch, load, logPath, logSession, merge, namedSession, parseReply, reap, record, reopen, start, startWorker, status } from './service.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const FAKE = join(HERE, '..', '..', 'qualify', 'fake-acp-agent.mjs')
@@ -467,7 +467,7 @@ function orphan() {
 }
 const posixOnly = { skip: skip || (process.platform === 'win32' && 'POSIX only') }
 
-test('a cancel ends the turn as cancelled, stops the children it started (a detached one too), keeps the worker and what it had before the turn; a stop leaves nothing (POSIX)', posixOnly, async () => {
+test('a cancel ends the turn as cancelled, stops the children it started (a detached one too), keeps what the worker had before the turn; one that stopped a process in the worker\'s own group retires the worker; a stop leaves nothing (POSIX)', posixOnly, async () => {
   const p = project('cancel')
   begin(p)
   const file = join(root, 'cancel-children.jsonl')
@@ -487,17 +487,13 @@ test('a cancel ends the turn as cancelled, stops the children it started (a deta
     assert.equal((await turn).stopReason, 'cancelled')
     await until(() => live(kids).length === 0, 5_000, 'both children to stop')
     assert.deepEqual(live([w.pid, helper, stranger]).sort(), [w.pid, helper, stranger].sort(), 'the worker, its pre-turn helper and the stranger are kept')
+    assert.match(c.restart, /own group \(\d+\)/) // the sleep ran in the worker's group
+    assert.equal(c.reusable, false)
+    assert.equal(w.reusable(), false)
+    await assert.rejects(w.prompt('NONCE-NEXT1 answer this one', { timeoutMs: 10_000 }), /must not take another turn: the cancel stopped processes in the worker's own group/)
 
-    const next = await w.prompt('NONCE-NEXT1 answer this one', { timeoutMs: 10_000 })
-    assert.equal(next.stopReason, 'end_turn')
-    assert.match(next.text, /NONCE-NEXT1/)
-    const idle = await w.cancel() // the turn has ended: a cancel now stops nothing
-    assert.equal(idle.stopped, undefined)
-    assert.ok(idle.idle)
-    const second = noted(file).filter((n) => ['sleep', 'detached'].includes(n.kind)).slice(2).map((n) => n.pid)
-    assert.equal(live(second).length, 2)
     const all = noted(file).map((n) => n.pid)
-    assert.equal(all.length, 6) // the agent, its helper, and two children per turn
+    assert.equal(all.length, 4) // the agent, its helper, and the turn's two children
     await w.stop()
     await until(() => live(all).length === 0, 5_000, 'no process left after the stop')
     assert.deepEqual(live([stranger]), [stranger])
@@ -505,6 +501,57 @@ test('a cancel ends the turn as cancelled, stops the children it started (a deta
   } finally {
     await w.stop()
     if (stranger) try { process.kill(stranger, 'SIGKILL') } catch {}
+  }
+})
+
+test('a cancel that stopped nothing in the worker\'s group keeps the worker for the next turn; late chunks of the cancelled turn, between turns, are dropped (POSIX)', posixOnly, async () => {
+  const p = project('cancel-keep')
+  begin(p)
+  const file = join(root, 'cancel-keep.jsonl')
+  const w = startWorker(ctx(p), { agent: [process.execPath, FAKE, '--helper-at-session', '--child-job', '--tail', 'after-cancel-response', '--tail-chunks', '3', '--pid-file', file, ...SLOW] })
+  try {
+    const turn = w.prompt('a long task', { timeoutMs: 60_000 })
+    await until(() => pidOf(file, 'detached'), 10_000, 'the detached child')
+    const c = await w.cancel()
+    assert.equal(c.acknowledged, true)
+    assert.deepEqual(c.stopped, [pidOf(file, 'detached')])
+    assert.equal(c.restart, undefined)
+    assert.equal(c.reusable, true)
+    await turn
+    await until(() => w.dropped() >= 3, 5_000, 'the late chunks of the cancelled turn')
+    const next = await w.prompt('NONCE-NEXT1 answer this one', { timeoutMs: 10_000 })
+    assert.equal(next.stopReason, 'end_turn')
+    assert.match(next.text, /NONCE-NEXT1/)
+    assert.doesNotMatch(next.text, /tail/)
+    const idle = await w.cancel() // the turn has ended: a cancel now stops nothing
+    assert.equal(idle.stopped, undefined)
+    assert.ok(idle.idle)
+    const second = noted(file).filter((n) => n.kind === 'detached').slice(1).map((n) => n.pid)
+    assert.equal(live(second).length, 1)
+    const all = noted(file).map((n) => n.pid)
+    await w.stop()
+    await until(() => live(all).length === 0, 5_000, 'no process left after the stop')
+  } finally {
+    await w.stop()
+  }
+})
+
+test('a cancel the worker does not acknowledge retires it: no further turn on that process (POSIX)', posixOnly, async () => {
+  const p = project('cancel-unacked')
+  begin(p)
+  const w = startWorker(ctx(p), { agent: [process.execPath, FAKE, '--ignore-cancel', '--slow-ms', '60000'], cancelGraceMs: 500 })
+  try {
+    const turn = w.prompt('NONCE-SLOW1 a slow task', { timeoutMs: 60_000 })
+    await pause(500)
+    const c = await w.cancel()
+    assert.equal(c.acknowledged, false)
+    assert.equal(c.reusable, false)
+    assert.match(c.retired, /not acknowledged/)
+    await assert.rejects(w.prompt('NONCE-NEXT2 answer this one'), /must not take another turn/)
+    await w.stop()
+    assert.ok((await turn).lost)
+  } finally {
+    await w.stop()
   }
 })
 
@@ -721,10 +768,10 @@ test('the log is hash-chained, keyed and anchored in Beads: edits, forgeries and
   const { hash, reason, ...flipped } = { ...last, ok: true }
 
   put([...lines.slice(0, -1), lines.at(-1).replace('"ok":false', '"ok":true')])
-  assert.throws(() => load(ctx(p)), /broken at line 4/) // (a) an edited last line
+  assert.throws(() => load(ctx(p)), new RegExp(`broken at line ${lines.length}$`)) // (a) an edited last line
   const sha = (k) => createHmac('sha256', k).update(JSON.stringify(flipped)).digest('hex')
   put([...lines.slice(0, -1), JSON.stringify({ ...flipped, hash: sha('a guessed key') })])
-  assert.throws(() => load(ctx(p)), /broken at line 4/) // a chain rebuilt without the key
+  assert.throws(() => load(ctx(p)), new RegExp(`broken at line ${lines.length}$`)) // a chain rebuilt without the key
   put([...lines.slice(0, -1), JSON.stringify({ ...flipped, hash: sha(readFileSync(process.env.AFOX_GATE_KEY_FILE, 'utf8').trim()) })])
   assert.throws(() => load(ctx(p)), /does not match the head anchored in Beads/) // a writer with the key, but not Beads
   put(lines.slice(0, -1))
@@ -882,4 +929,198 @@ test('a fence opened on the first line fails closed: the body is not read, so th
   const s = { ticket: 'gt-1', attempt: 1 }
   const r = parseReply('NONCE-1 ASG-1 REV-abc123 ```json\n{"kind": "findings", "findings": []}\n```', s)
   assert.deepEqual([r.nonce, r.assignmentId, r.revision, r.body], ['NONCE-1', 'ASG-1', 'abc123', {}])
+})
+
+// --- named workers (afox-2fc): a session per ticket and role, resumed in a new process per assignment ---
+// One fake harness per role with a fixed command line: what it replies and how it behaves come from files the test rewrites.
+function harness(name, ...always) {
+  const state = join(root, `${name}-state.json`)
+  const replyFile = join(root, `${name}-reply.json`)
+  const flagsFile = join(root, `${name}-flags.json`)
+  const agent = [process.execPath, FAKE, '--state', state, '--reply-extra', replyFile, '--flags-file', flagsFile, ...always]
+  return {
+    state,
+    next(body, ...flags) {
+      writeFileSync(replyFile, JSON.stringify({ 'NONCE-': JSON.stringify(body) }))
+      writeFileSync(flagsFile, JSON.stringify(flags))
+      return agent
+    },
+    prompts: (sessionId) => JSON.parse(readFileSync(state, 'utf8')).sessions[sessionId].history.filter((h) => h.role === 'user').map((h) => h.text),
+  }
+}
+const sessions = (p) => logged(p, 'session')
+
+for (const [how, flags, method] of [['session/resume', ['--resume'], 'session/resume'], ['session/load, whose replayed history is not taken as the reply', [], 'session/load']]) {
+  test(`a correction resumes DEVELOPER's session in a new process (${how}) and is answered with the new nonce; TESTER has its own session`, { skip }, async () => {
+    const p = project(`named-${method.slice(8)}`)
+    begin(p)
+    const dev = harness(`named-${method.slice(8)}-dev`, ...flags)
+    const tester = harness(`named-${method.slice(8)}-tester`, ...flags)
+    const first = await dispatch({ ...ctx(p), agent: dev.next(handoff(p.commit())), timeoutMs: 10_000 })
+    assert.equal(first.outcome, 'applied', first.reason)
+    assert.equal(first.session.method, 'session/new')
+    const t = await dispatch({ ...ctx(p), agent: tester.next(verdict('fail')), timeoutMs: 10_000 })
+    assert.equal(t.phase, 'develop')
+    assert.equal(t.session.method, 'session/new')
+    assert.notEqual(t.session.id, first.session.id)
+
+    const correction = await dispatch({ ...ctx(p), agent: dev.next(handoff(p.commit())), timeoutMs: 10_000 })
+    assert.equal(correction.outcome, 'applied', correction.reason)
+    assert.equal(correction.session.id, first.session.id)
+    assert.equal(correction.session.method, method)
+    assert.notEqual(correction.assignment, first.assignment)
+    assert.notEqual(correction.nonce, first.nonce)
+    if (method === 'session/load') assert.ok(correction.session.droppedChunks >= 1, 'the replay streams the first reply, which must be dropped')
+    else assert.equal(correction.session.droppedChunks, undefined)
+    const asked = dev.prompts(first.session.id)
+    assert.equal(asked.length, 2)
+    assert.match(asked[0], new RegExp(first.nonce))
+    assert.match(asked[1], new RegExp(correction.nonce))
+
+    const dev2 = sessions(p).filter((r) => r.role === 'DEVELOPER')
+    assert.deepEqual(dev2.map((r) => [r.sessionId, r.method, r.scope]), [[first.session.id, 'session/new', 'ticket'], [first.session.id, method, 'ticket']])
+    assert.notEqual(dev2[0].pid, dev2[1].pid)
+    assert.deepEqual(dev2[1].harness, dev2[0].harness)
+    assert.equal(dev2[1].cwd, p.repo)
+    assert.equal(dev2[1].home.HOME, process.env.HOME)
+  })
+}
+
+test('a stale reply to an earlier assignment in the resumed session is rejected; the redelivery has a new nonce and is answered in the same session', { skip }, async () => {
+  const p = project('named-stale')
+  begin(p)
+  const dev = harness('named-stale-dev', '--resume')
+  const tester = harness('named-stale-tester', '--resume')
+  const first = await dispatch({ ...ctx(p), agent: dev.next(handoff(p.commit())), timeoutMs: 10_000 })
+  await dispatch({ ...ctx(p), agent: tester.next(verdict('fail')), timeoutMs: 10_000 })
+  const r2 = p.commit()
+  const stale = await dispatch({ ...ctx(p), agent: dev.next(handoff(r2), '--answer-first'), timeoutMs: 10_000 })
+  assert.equal(stale.outcome, 'rejected')
+  assert.match(stale.reason, new RegExp(`assignment ${first.assignment} was already answered`))
+  assert.equal(stale.session.id, first.session.id)
+  const again = await dispatch({ ...ctx(p), agent: dev.next(handoff(r2)), timeoutMs: 10_000 })
+  assert.equal(again.outcome, 'applied', again.reason)
+  assert.equal(again.assignment, stale.assignment)
+  assert.notEqual(again.nonce, stale.nonce)
+  assert.equal(again.session.id, first.session.id)
+  assert.equal(dev.prompts(first.session.id).length, 3)
+  const { records } = load(ctx(p))
+  assert.equal(records.filter((r) => r.kind === 'event' && r.event.type === 'redeliver' && r.event.assignmentId === stale.assignment).length, 1)
+})
+
+test('another harness command starts a new session; a resume that fails opens a new one and logs why', { skip }, async () => {
+  const p = project('named-switch')
+  begin(p)
+  const dev = harness('named-switch-dev', '--resume')
+  const tester = harness('named-switch-tester', '--resume')
+  const first = await dispatch({ ...ctx(p), agent: dev.next(handoff(p.commit())), timeoutMs: 10_000 })
+  await dispatch({ ...ctx(p), agent: tester.next(verdict('fail')), timeoutMs: 10_000 })
+  rmSync(dev.state) // the harness lost its sessions
+  const lostState = await dispatch({ ...ctx(p), agent: dev.next(handoff(p.commit())), timeoutMs: 10_000 })
+  assert.equal(lostState.outcome, 'applied', lostState.reason)
+  assert.equal(lostState.session.method, 'session/new')
+  assert.match(lostState.session.resumeFailed, /session\/resume failed: unknown session/)
+  assert.notEqual(lostState.session.id, first.session.id)
+  assert.equal(sessions(p).at(-1).previous, first.session.id)
+
+  await dispatch({ ...ctx(p), agent: tester.next(verdict('fail')), timeoutMs: 10_000 })
+  const other = await dispatch({ ...ctx(p), agent: worker(handoff(p.commit())), timeoutMs: 10_000 })
+  assert.equal(other.session.method, 'session/new')
+  assert.equal(other.session.resumeFailed, undefined)
+  assert.notEqual(other.session.id, lostState.session.id)
+})
+
+test('after an acknowledged cancel that stopped a process in the worker\'s group, and after an unacknowledged one, the next dispatch starts a new process, resumes the session and gives a new nonce (POSIX)', posixOnly, async () => {
+  const p = project('named-cancel')
+  begin(p)
+  const dev = harness('named-cancel-dev', '--resume')
+  const pids = join(root, 'named-cancel-pids.jsonl')
+  const r1 = p.commit()
+  const cancelled = []
+  for (const flags of [['--child-sleep', '--slow-ms', '60000'], ['--ignore-cancel', '--slow-ms', '60000']]) {
+    const stop = new AbortController()
+    const before = noted(pids).length
+    const running = dispatch({ ...ctx(p), agent: dev.next(handoff(r1), '--pid-file', pids, ...flags), timeoutMs: 60_000, cancelGraceMs: 500, signal: stop.signal })
+    await until(() => noted(pids).slice(before).some((n) => n.kind === (flags[0] === '--child-sleep' ? 'sleep' : 'agent')), 20_000, 'the worker')
+    await pause(500)
+    stop.abort()
+    const r = await running
+    assert.equal(r.outcome, 'cancelled')
+    if (flags[0] === '--child-sleep') {
+      assert.equal(r.cancel.acknowledged, true)
+      assert.match(r.cancel.restart, /own group/)
+    } else {
+      assert.equal(r.cancel.acknowledged, false)
+      assert.match(r.cancel.retired, /not acknowledged/)
+    }
+    assert.equal(r.cancel.reusable, false)
+    await until(() => live(noted(pids).map((n) => n.pid)).length === 0, 5_000, 'the worker and its children to stop')
+    cancelled.push(r)
+  }
+  const next = await dispatch({ ...ctx(p), agent: dev.next(handoff(r1), '--pid-file', pids), timeoutMs: 10_000 })
+  assert.equal(next.outcome, 'applied', next.reason)
+  const all = [...cancelled, next]
+  assert.equal(new Set(all.map((r) => r.assignment)).size, 1) // a cancel is not a loss: the same assignment
+  assert.equal(new Set(all.map((r) => r.nonce)).size, 3) // but each delivery after a cancel has a new nonce
+  assert.equal(new Set(all.map((r) => r.session.id)).size, 1)
+  assert.deepEqual(all.map((r) => r.session.method), ['session/new', 'session/resume', 'session/resume'])
+  const agents = noted(pids).filter((n) => n.kind === 'agent').map((n) => n.pid)
+  assert.equal(new Set(agents).size, 3) // a new process each time
+  assert.deepEqual(dev.prompts(next.session.id).map((t) => t.match(/NONCE-[A-Z0-9]+/)[0]), all.map((r) => r.nonce))
+})
+
+test('ARCHITECT keeps one session across tickets, keyed by role only; ORCHESTRATOR is keyed the same way', { skip }, async () => {
+  const architect = harness('named-architect', '--resume')
+  const decided = []
+  const shared = project('named-arch')
+  for (const name of ['a', 'b']) {
+    const p = { ...shared, ticket: beads(['q', `gate test named-arch-${name}`]).out } // two tickets of one repository
+    begin(p, { ...POLICY, escalateAtCycle: 2 })
+    direct(p, 'DEVELOPER', 'r1', handoff('r1'))
+    direct(p, 'TESTER', 'r1', verdict('pass'))
+    direct(p, 'REVIEWER', 'r1', findings('F1'))
+    direct(p, 'DEVELOPER', 'r2', fixed('r2', 'F1'))
+    direct(p, 'TESTER', 'r2', verdict('fail'))
+    assert.equal(direct(p, 'DEVELOPER', 'r3', handoff('r3')).phase, 'escalated')
+    const r = await dispatch({ ...ctx(p), agent: architect.next({ revision: 'r3', kind: 'decision', outcome: 'accept', reason: 'good enough' }), timeoutMs: 10_000 })
+    assert.equal(r.outcome, 'applied', r.reason)
+    assert.equal(r.phase, 'closed')
+    assert.equal(sessions(p).at(-1).scope, 'role')
+    decided.push({ p, r })
+  }
+  const [a, b] = decided
+  assert.equal(a.r.session.method, 'session/new')
+  assert.equal(b.r.session.method, 'session/resume')
+  assert.equal(b.r.session.id, a.r.session.id)
+  assert.equal(architect.prompts(a.r.session.id).length, 2)
+
+  const orchestrator = harness('named-orchestrator', '--resume').next({})
+  assert.equal(namedSession(ctx(a.p), 'ORCHESTRATOR', { agent: orchestrator }).resume, null)
+  logSession(ctx(a.p), 'ORCHESTRATOR', namedSession(ctx(a.p), 'ORCHESTRATOR', { agent: orchestrator }), { sessionId: 'fake-orchestrator-1', method: 'session/new' })
+  const inB = namedSession(ctx(b.p), 'ORCHESTRATOR', { agent: orchestrator })
+  assert.equal(inB.scope, 'role')
+  assert.deepEqual(inB.resume, { sessionId: 'fake-orchestrator-1' })
+  assert.equal(namedSession(ctx(b.p), 'DEVELOPER', { agent: orchestrator }).scope, 'ticket')
+})
+
+test('rejected replies are delivered again in the same session; after rejectLimit the new owner gets a new session, which later deliveries resume', { skip }, async () => {
+  const p = project('named-reassign')
+  begin(p)
+  const dev = harness('named-reassign-dev', '--resume')
+  const seen = []
+  for (let i = 0; i < POLICY.rejectLimit; i++) {
+    const r = await dispatch({ ...ctx(p), agent: dev.next({ kind: 'not a handoff' }), timeoutMs: 10_000 })
+    assert.equal(r.outcome, 'rejected')
+    seen.push(r)
+  }
+  assert.equal(new Set(seen.map((r) => r.session.id)).size, 1)
+  assert.equal(new Set(seen.map((r) => r.nonce)).size, POLICY.rejectLimit)
+  const fresh = await dispatch({ ...ctx(p), agent: dev.next({ kind: 'not a handoff' }), timeoutMs: 10_000 })
+  assert.notEqual(fresh.assignment, seen[0].assignment)
+  assert.equal(fresh.session.method, 'session/new')
+  assert.notEqual(fresh.session.id, seen[0].session.id)
+  const after = await dispatch({ ...ctx(p), agent: dev.next(handoff(p.commit())), timeoutMs: 10_000 })
+  assert.equal(after.outcome, 'applied', after.reason)
+  assert.equal(after.session.id, fresh.session.id)
+  assert.equal(after.session.method, 'session/resume')
 })
