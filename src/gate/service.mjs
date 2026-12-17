@@ -7,7 +7,7 @@ import { homedir, userInfo } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { createInterface } from 'node:readline/promises'
 import { fileURLToPath } from 'node:url'
-import { askOnce, descendants, startedAt, startTimes, stopProblems, stopProcess, stopTree } from './acp.mjs'
+import { descendants, openWorker, orphans, startedAt, startTimes, stopProblems, stopProcess, stopTree } from './acp.mjs'
 import { POLICY, apply, canClose, createTicket, mergeCheck, needs, replay } from './gate.mjs'
 
 // --- processes ------------------------------------------------------------------
@@ -417,10 +417,10 @@ export function reap(ctx) {
 }
 
 // All descendants: detached ones escape the group kill, and after the leader dies its group is only stopped PID by PID.
-function watchDescendants(w, save) {
+function watchDescendants(w, save, running) {
   const known = new Set(w.descendants.map((d) => `${d.pid}@${d.started}@${d.args}`))
   const check = () => {
-    const found = descendants(w.pid)
+    const found = descendants(w.pid, undefined, { groups: running() }) // a live, unreaped worker still owns its group
     const times = startTimes(found.map((d) => d.pid))
     const add = found.filter((d) => times.has(d.pid) && !known.has(`${d.pid}@${times.get(d.pid)}@${d.args}`)).map((d) => ({ pid: d.pid, group: d.group, started: times.get(d.pid), args: d.args }))
     if (!add.length) return
@@ -434,8 +434,61 @@ function watchDescendants(w, save) {
 }
 const DESCENDANT_CHECK_MS = 1_000
 
-// Only a lost worker, or one whose replies were rejected rejectLimit times, gets a successor (and counts toward the retry limit).
-export async function dispatch({ repo, ticket, bdArgs = [], agent, timeoutMs, killGraceMs }) {
+const stopIfSame = (d, notStopped) => {
+  if (!same(d.pid, d.started, d.args)) return false
+  const left = stopProblems(stopProcess(d.pid, { started: d.started }))
+  if (left) notStopped.push(left)
+  return true
+}
+
+// A worker with its signed file and descendant watch. cancel() ends the turn and stops what the turn started, keeping the worker; stop() ends both.
+export function startWorker(ctx, { agent, cwd = ctx.repo, assignment = null, killGraceMs, cancelGraceMs } = {}) {
+  let pidFile = null
+  let watch = null
+  let w = null
+  let worker = null
+  let baseline = new Set()
+  let turnAt = null
+  const notStopped = []
+  const born = (d) => `${d.pid}@${d.started}` // not args: a shell that execs keeps its PID and start value
+  const onSpawn = (pid) => {
+    const file = workerFile(ctx, pid)
+    try {
+      w = { pid, started: startedAt(pid), command: agent, assignment, at: new Date().toISOString(), owner: self(), descendants: [] }
+      writeWorker(file, w)
+    } catch (e) { stopTree(pid, 'SIGKILL', { pinned: true }); throw e } // the worker's handle is still held
+    pidFile = file
+    watch = watchDescendants(w, () => writeWorker(file, w), () => worker?.running() ?? true)
+  }
+  const escaped = (since) => {
+    const found = orphans(since, new Set((w?.descendants ?? []).map((d) => d.pid)))
+    return found.length ? { maybeEscaped: found } : {}
+  }
+  // Processes the harness had before the turn (its engine, MCP servers) stay with the worker after a cancel.
+  const onTurn = () => { watch?.check(); baseline = new Set((w?.descendants ?? []).map(born)); turnAt = Date.now() }
+  const afterCancel = () => {
+    watch?.check()
+    const stopped = (w?.descendants ?? []).filter((d) => !baseline.has(born(d)) && stopIfSame(d, notStopped)).map((d) => d.pid)
+    return { stopped, ...escaped(turnAt), ...(notStopped.length ? { notStopped: notStopped.splice(0) } : {}) }
+  }
+  worker = openWorker({ command: agent, cwd, killGraceMs, onSpawn, beforeStop: () => watch?.check(), onTurn, afterCancel })
+  return {
+    pid: worker.pid,
+    prompt: (text, opts = {}) => worker.prompt(text, { cancelGraceMs, ...opts }),
+    cancel: (opts = {}) => worker.cancel({ graceMs: cancelGraceMs, ...opts }),
+    async stop() {
+      let ended
+      try { ended = await worker.stop() } finally { watch?.stop() }
+      const stopped = (w?.descendants ?? []).filter((d) => stopIfSame(d, notStopped)).map((d) => d.pid) // detached children escape the group kill
+      const report = { stopped, ...escaped(w ? Date.parse(w.at) : null), notStopped: [...ended.notStopped, ...notStopped.splice(0)] }
+      if (pidFile) { unlinkSync(pidFile); pidFile = null }
+      return report
+    },
+  }
+}
+
+// Only a lost worker, or one whose replies were rejected rejectLimit times, gets a successor (and counts toward the retry limit). A cancel (signal) is neither.
+export async function dispatch({ repo, ticket, bdArgs = [], agent, timeoutMs, killGraceMs, cancelGraceMs, signal }) {
   const ctx = { repo, ticket, bdArgs }
   const { stopped: leftovers, refused, notStopped } = reap(ctx)
   const reaped = { leftovers, ...(refused.length ? { refusedWorkerFiles: refused } : {}) }
@@ -462,39 +515,31 @@ export async function dispatch({ repo, ticket, bdArgs = [], agent, timeoutMs, ki
     s = r.state
     a = r.assignment
   }
-  let pidFile = null
-  let watch = null
-  let w = null
-  const onSpawn = (pid) => {
-    const file = workerFile(ctx, pid)
-    try {
-      w = { pid, started: startedAt(pid), command: agent, assignment: a.id, at: new Date().toISOString(), owner: self(), descendants: [] }
-      writeWorker(file, w)
-    } catch (e) { stopTree(pid, 'SIGKILL', { pinned: true }); throw e } // askOnce still holds the worker's handle
-    pidFile = file
-    watch = watchDescendants(w, () => writeWorker(file, w))
-  }
+  const worker = startWorker(ctx, { agent, assignment: a.id, killGraceMs, cancelGraceMs })
   let reply
+  let ended
   try {
-    reply = await askOnce({ command: agent, cwd: repo, prompt: brief(s, a), timeoutMs, killGraceMs, onSpawn, beforeStop: () => watch?.check() })
+    reply = await worker.prompt(brief(s, a), { timeoutMs, signal })
   } finally {
-    watch?.stop()
-    for (const d of w?.descendants ?? []) {
-      if (!same(d.pid, d.started, d.args)) continue
-      const left = stopProblems(stopProcess(d.pid, { started: d.started })) // no worker outlives a call, detached children included
-      if (left) notStopped.push(left)
-    }
-    if (pidFile) unlinkSync(pidFile)
+    ended = await worker.stop() // one assignment per call: no worker outlives it, not even after a cancel
   }
-  if (reply.notStopped) notStopped.push(...reply.notStopped)
+  notStopped.push(...ended.notStopped)
+  const escaped = ended.maybeEscaped ? { maybeEscaped: ended.maybeEscaped } : {}
+  const { notStopped: cancelLeft = [], ...cancelled } = reply.cancel ?? {}
+  notStopped.push(...cancelLeft)
+  const cancel = reply.cancel ? { cancel: cancelled } : {}
+  if (reply.cancelled) {
+    withLog(ctx, ({ append }) => append({ kind: 'action', action: 'dispatch', ok: false, cancelled: true, assignment: a.id, stopReason: reply.cancel?.stopReason ?? null }))
+    return { outcome: 'cancelled', assignment: a.id, ...cancel, ...escaped, ...reaped, ...notStoppedOut() }
+  }
   if (reply.lost) {
     withLog(ctx, ({ append }) => append({ kind: 'action', action: 'dispatch', ok: false, lost: true, assignment: a.id, reason: reply.lost }))
-    return { outcome: 'lost', assignment: a.id, reason: reply.lost, ...reaped, ...notStoppedOut() }
+    return { outcome: 'lost', assignment: a.id, reason: reply.lost, ...cancel, ...escaped, ...reaped, ...notStoppedOut() }
   }
   let report = { ...parseReply(reply.text, s), delivery: a.id }
   if (['develop', 'dispose'].includes(a.stage)) report = normalise(repo, report)
   const res = record(ctx, report)
-  return { outcome: res.ok ? 'applied' : 'rejected', assignment: a.id, reason: res.reason, phase: res.state.phase, ...reaped, ...notStoppedOut() }
+  return { outcome: res.ok ? 'applied' : 'rejected', assignment: a.id, reason: res.reason, phase: res.state.phase, ...escaped, ...reaped, ...notStoppedOut() }
 }
 
 function closeReason(s) {
@@ -633,7 +678,7 @@ const USAGE = `usage: node src/gate/service.mjs <command> --repo <dir> --ticket 
   start    --branch <ticket branch> --criterion <text> (repeat)
                                                 create the Beads gate and the log
   dispatch --agent '<JSON array: command, args>' [--timeout-ms <n>]
-                                                assign the next stage to one ACP worker
+                                                assign the next stage to one ACP worker; SIGINT or SIGTERM cancels the turn
   edit     --revision <commit>                  the checkout moved off the candidate (one-checkout mode)
   unblock                                       resume a blocked ticket
   reopen                                        start the next attempt after the branch moved past a done decision
@@ -669,7 +714,12 @@ async function main(argv) {
   const ctx = { repo: resolve(o.repo || '.'), ticket: o.ticket, bdArgs: o['bd-arg'] }
   switch (o.command) {
     case 'start': return start({ ...ctx, branch: o.branch, criteria: o.criterion })
-    case 'dispatch': return dispatch({ ...ctx, agent: JSON.parse(o.agent), timeoutMs: o['timeout-ms'] ? Number(o['timeout-ms']) : undefined })
+    case 'dispatch': {
+      // SIGINT or SIGTERM cancels the turn: session/cancel, then every process the worker started is stopped.
+      const cancel = new AbortController()
+      for (const sig of ['SIGINT', 'SIGTERM']) process.once(sig, () => cancel.abort())
+      return dispatch({ ...ctx, agent: JSON.parse(o.agent), timeoutMs: o['timeout-ms'] ? Number(o['timeout-ms']) : undefined, signal: cancel.signal })
+    }
     case 'edit': return record(ctx, { type: 'edit', revision: revisionOf(ctx.repo, o.revision) })
     case 'unblock': return record(ctx, { type: 'unblock' })
     case 'reopen': return reopen(ctx)
@@ -685,7 +735,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     (r) => {
       const { state, ...shown } = r ?? {}
       console.log(JSON.stringify(shown, null, 1))
-      process.exitCode = shown.ok === false || shown.violation || ['lost', 'rejected', 'blocked'].includes(shown.outcome) ? 1 : 0
+      process.exitCode = shown.ok === false || shown.violation || ['lost', 'rejected', 'blocked', 'cancelled'].includes(shown.outcome) ? 1 : 0
     },
     (e) => { console.error(e.message); process.exitCode = 2 },
   )
