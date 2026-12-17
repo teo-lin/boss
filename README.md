@@ -50,6 +50,10 @@ Check what a change actually produces without paying for N sessions:
 FLEET_DRY_RUN=1 ./bin/fleet.sh    # prints each pane's composed command, spawns nothing
 ```
 
+`npm test` runs every test and takes about 5 minutes, most of it in the gate tests
+(`src/gate/`). Without `bd` on PATH, the gate service tests (`src/gate/service.test.mjs`) are skipped.
+For the launcher only: `node --test src/fleet/fleet.test.mjs src/config/config.test.mjs`.
+
 # Why?
 
 - context rot
@@ -63,7 +67,8 @@ account-dependent — add it yourself with `-m provider/model` and `prompt_style
 ## QuickStart
 
 `config/tmux.conf` — the original. `~/.tmux.conf` is a symlink to it. Edit this file.
-`bin/fleet.sh` — spawn one pane per role in `config/roles.yml`.
+`fleet` makes that link only when `~/.tmux.conf` is absent, a dangling link or already afox's; a file of your own, or a link to one, stays and `fleet` prints the `ln` command to switch.
+`bin/fleet.sh` — spawn one pane per role in `config/roles.yml`. Without the `fleet` shell function, run `bin/fleet.sh` wherever this README says `fleet` (for example `bin/fleet.sh --cost`, `bin/fleet.sh --release`).
 `src/fleet/hold.sh` — runs in place of a `user`-style provider until the pane is addressed.
 `bin/board.mjs` — prints the Beads ticket list as markdown checkboxes; ORCHESTRATOR shows it in its own thread.
 `setup.sh` — installs a `fleet` shell function into your rc. Idempotent.
@@ -110,8 +115,8 @@ exec $SHELL             # or just open a new pane
 ```
 
 Updating from the flat layout (before `bin/`, `src/` and `config/`): your `fleet` function
-still calls `./fleet.sh` at the root, which now only hands over to `bin/fleet.sh`, so nothing
-breaks. Re-run `./setup.sh` to point the function at `bin/fleet.sh` directly. The next `fleet`
+still calls `./fleet.sh` at the root, which now only hands over to `bin/fleet.sh`, so the
+command itself keeps working. Re-run `./setup.sh` to point the function at `bin/fleet.sh` directly. The next `fleet`
 run re-points `~/.tmux.conf` at `config/tmux.conf`. A bare `FLEET_ROLES=roles.local.yml`
 in `.env` is now looked up in `config/`. Three cases need a hand edit:
 

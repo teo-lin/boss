@@ -107,17 +107,23 @@ ROLES_FILE="${FLEET_ROLES:-roles.yml}"
 [[ "$ROLES_FILE" == */* ]] || ROLES_FILE="$DIR/config/$ROLES_FILE"
 [ -f "$ROLES_FILE" ] || { echo "missing $ROLES_FILE" >&2; exit 1 }
 
-# ~/.tmux.conf must symlink to this repo's tmux.conf (mouse on, prefix C-\).
-# A move/rename of this repo leaves a dangling link and tmux silently falls
-# back to stock defaults (mouse off, C-b) — re-point it on every run instead
-# of trusting a one-time manual symlink. Only touch it if it is already a
-# symlink (or absent): a real file there is the user's own config, not ours.
+# A moved repo leaves a dangling link and tmux silently drops to stock keys, so re-point absent, dangling or own links only.
 TMUX_CONF="$HOME/.tmux.conf"
+OWN_CONF="$DIR/config/tmux.conf"
 if [ ! -e "$TMUX_CONF" ] || [ -L "$TMUX_CONF" ]; then
-  # Links made before tmux.conf moved to config/ still name the root copy: this re-points them too.
-  if [ "$(readlink "$TMUX_CONF" 2>/dev/null)" != "$DIR/config/tmux.conf" ]; then
-    ln -sfn "$DIR/config/tmux.conf" "$TMUX_CONF"
-    tmux source-file "$TMUX_CONF" 2>/dev/null || true
+  LINK="$(readlink "$TMUX_CONF" 2>/dev/null)" || LINK=""
+  # Links made before tmux.conf moved to config/ still name the root copy: the elif re-points them too.
+  if [ "$LINK" = "$OWN_CONF" ] || { [ -e "$TMUX_CONF" ] && [ "${TMUX_CONF:A}" = "${OWN_CONF:A}" ]; }; then
+    :
+  elif [ ! -e "$TMUX_CONF" ] || [ "$LINK" = "$DIR/tmux.conf" ]; then
+    if [ -n "$FLEET_DRY_RUN" ]; then
+      echo "dry run: would link $TMUX_CONF to $OWN_CONF" >&2
+    else
+      ln -sfn "$OWN_CONF" "$TMUX_CONF"
+      tmux source-file "$TMUX_CONF" 2>/dev/null || true
+    fi
+  else
+    print -r -- "note: $TMUX_CONF links to $LINK, not afox's; to use afox's tmux.conf (mouse on, prefix C-\\): ln -sfn ${(q-)OWN_CONF} ${(q-)TMUX_CONF}" >&2
   fi
 else
   echo "warning: $TMUX_CONF exists and is not a symlink — not touching it (see README)" >&2
@@ -143,6 +149,11 @@ done <<< "$ROLES_OUT"
 
 # roles.mjs die()s on a bad provider or model and has printed why.
 [ ${#NAMES} -gt 0 ] || { echo "roles.mjs produced no roles (see error above)" >&2; exit 1 }
+
+# Panes run in the target repo, so a relative bin/board.mjs only resolves when the fleet targets afox itself.
+BOARD_REL='node bin/board.mjs'
+BOARD_ABS="node ${(q-)DIR}/bin/board.mjs"
+PROMPTS=("${(@)PROMPTS//$BOARD_REL/$BOARD_ABS}")
 
 # New panes inherit the cwd of whatever invoked this script, so pin it: an
 # unexpected cwd means a fresh trust prompt and agents editing the wrong tree.
@@ -337,7 +348,7 @@ if [ -f "$PIDFILE" ]; then
 fi
 nohup node "$COST_MJS" watch "$MANIFEST" >"${MANIFEST%.json}.log" 2>&1 &
 echo $! > "$PIDFILE"
-echo "cost monitor: fleet --cost   (log: ${MANIFEST%.json}.log)"
+echo "cost monitor: fleet --cost, or ${(q-)DIR}/bin/fleet.sh --cost without the shell function   (log: ${MANIFEST%.json}.log)"
 
 # Built with -d to avoid flicker, but the caller asked for it — so show it.
 tmux select-window -t "$NEW_WIN"
