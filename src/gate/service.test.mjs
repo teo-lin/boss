@@ -11,7 +11,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { openWorker, startedAt } from './acp.mjs'
 import { POLICY } from './gate.mjs'
-import { anchor, brief, close, confirmAnchor, dispatch, load, logPath, logSession, merge, namedSession, parseReply, reap, record, reopen, start, startWorker, status } from './service.mjs'
+import { anchor, brief, close, confirmAnchor, dispatch, ledger, load, logPath, logSession, merge, namedSession, parseReply, reap, record, reopen, replyIn, start, startWorker, status } from './service.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const FAKE = join(HERE, '..', '..', 'qualify', 'fake-acp-agent.mjs')
@@ -1233,4 +1233,126 @@ test('a forged session line after the anchored head is never resumed, and blocks
   assert.deepEqual(namedSession(ctx(p), 'DEVELOPER', { agent: dev.next(handoff('x')) }).resume, { sessionId: first.session.id })
   await assert.rejects(dispatch({ ...ctx(p), agent: dev.next(handoff(p.commit())), timeoutMs: 10_000 }), /1 line after the head anchored in Beads/)
   assert.equal(JSON.parse(readFileSync(dev.state, 'utf8')).sessions['fake-forged'], undefined)
+})
+
+// --- the assignment ledger ------------------------------------------------------------
+const deliveries = (p) => ledger(load(ctx(p)).records)
+const safely = (fn) => () => { try { return fn() } catch { return null } } // a file read while it is written
+const history = (h) => Object.entries(JSON.parse(readFileSync(h.state, 'utf8')).sessions).flatMap(([id, x]) => x.history.map((m) => ({ ...m, session: id })))
+const asked = (h, nonce) => history(h).filter((m) => m.role === 'user' && (!nonce || m.text.includes(nonce)))
+const cliDispatch = (p, agent, ...more) => spawn(process.execPath, [SERVICE, 'dispatch', '--repo', p.repo, '--ticket', p.ticket, '--bd-arg', '--sandbox', '--agent', JSON.stringify(agent), '--timeout-ms', '60000', ...more], { stdio: ['ignore', 'pipe', 'ignore'] })
+
+// A command-line dispatch killed with SIGKILL once its prompt is in the agent's saved history: afox dies between delivery and answer.
+async function crashMidTurn(p, agent, h) {
+  const proc = cliDispatch(p, agent)
+  await until(safely(() => asked(h).length === 1), 20_000, 'the prompt in the agent history')
+  proc.kill('SIGKILL')
+  await exited(proc)
+  const rows = deliveries(p)
+  assert.equal(rows.length, 1)
+  assert.equal(rows[0].state, 'sending')
+  return rows[0]
+}
+
+test('a delivery\'s turn in a replayed history: no prompt, a prompt without a reply, a reply; a reply under an earlier nonce does not count', () => {
+  const user = (text) => ({ role: 'user', text })
+  const agent = (text) => ({ role: 'agent', text })
+  assert.deepEqual(replyIn([user('NONCE-A ASG-1'), agent('NONCE-A ASG-1\n{}')], 'NONCE-B'), { prompts: 0, reply: null })
+  assert.deepEqual(replyIn([user('NONCE-B ASG-1'), agent('thinking')], 'NONCE-B'), { prompts: 1, reply: null })
+  assert.deepEqual(replyIn([user('NONCE-B ASG-1'), agent('NONCE-B ASG-1\n{}'), user('next')], 'NONCE-B'), { prompts: 1, reply: 'NONCE-B ASG-1\n{}' })
+  assert.deepEqual(replyIn([user('NONCE-A ASG-1'), agent('NONCE-A ASG-1'), user('NONCE-B ASG-1'), agent('NONCE-A ASG-1')], 'NONCE-B'), { prompts: 1, reply: null })
+  const line = (r) => ({ kind: 'action', ...r })
+  const sending = (assignment, nonce) => line({ action: 'delivery', state: 'sending', ticket: 'T-1', attempt: 1, role: 'DEVELOPER', assignment, nonce, revision: null, sessionId: 's' })
+  const rows = ledger([
+    sending('ASG-1', 'NONCE-1'), { kind: 'event', ok: true, event: { type: 'report', delivery: 'ASG-1' } },
+    sending('ASG-2', 'NONCE-2'), line({ action: 'dispatch', cancelled: true, assignment: 'ASG-2' }),
+    sending('ASG-2', 'NONCE-3'), line({ action: 'delivery', state: 'not-sent', assignment: 'ASG-2', nonce: 'NONCE-3' }),
+    sending('ASG-2', 'NONCE-4'), line({ action: 'delivery', state: 'unknown', assignment: 'ASG-2', nonce: 'NONCE-4', reason: 'r' }),
+    sending('ASG-3', 'NONCE-5'),
+  ])
+  assert.deepEqual(rows.map((r) => [r.nonce, r.state]), [['NONCE-1', 'answered'], ['NONCE-2', 'cancelled'], ['NONCE-3', 'not-sent'], ['NONCE-4', 'unknown'], ['NONCE-5', 'sending']])
+  assert.equal(rows[3].reason, 'r')
+})
+
+test('a cold delivery reaches its first turn exactly once; a dispatch while it is in flight, and a repeated request, return the same assignment and send nothing', posixOnly, async () => {
+  const p = project('ledger-cold')
+  begin(p)
+  const r1 = p.commit()
+  const dev = harness('ledger-cold-dev')
+  const proc = cliDispatch(p, dev.next(handoff(r1), '--slow-ms', '4000'))
+  let out = ''
+  proc.stdout.on('data', (d) => { out += d })
+  await until(safely(() => asked(dev).length === 1), 20_000, 'the prompt in the agent history')
+  const [row] = deliveries(p)
+  const again = await dispatch({ ...ctx(p), agent: dev.next(handoff(r1)), timeoutMs: 10_000 })
+  assert.equal(again.outcome, 'in-flight')
+  assert.equal(again.assignment, row.assignment)
+  assert.equal(again.nonce, row.nonce)
+  await exited(proc)
+  assert.equal(JSON.parse(out).outcome, 'applied', out)
+  assert.equal(asked(dev).length, 1, 'one prompt in all: the second dispatch sent nothing')
+  assert.equal(asked(dev, row.nonce).length, 1)
+  assert.equal(Object.keys(JSON.parse(readFileSync(dev.state, 'utf8')).sessions).length, 1)
+  const rows = deliveries(p)
+  assert.deepEqual(rows.map((r) => [r.assignment, r.nonce, r.state, r.role, r.attempt, r.ticket]), [[row.assignment, row.nonce, 'answered', 'DEVELOPER', 1, p.ticket]])
+  assert.equal(rows[0].sessionId, sessions(p)[0].sessionId)
+
+  const req = { type: 'assign', role: 'TESTER', requestId: 'ledger-same', assignmentId: 'ASG-L1', nonce: 'NONCE-L1' }
+  const first = record(ctx(p), req)
+  const repeat = record(ctx(p), { ...req, assignmentId: 'ASG-L2', nonce: 'NONCE-L2' })
+  assert.equal(first.assignment.id, 'ASG-L1')
+  assert.equal(repeat.repeated, true)
+  assert.equal(repeat.assignment.id, 'ASG-L1')
+  assert.equal(repeat.assignment.nonce, 'NONCE-L1')
+  assert.deepEqual(Object.keys(load(ctx(p)).state.assignments).filter((id) => id.startsWith('ASG-L')), ['ASG-L1'])
+})
+
+test('afox killed between delivery and answer, the reply not saved: the next dispatch reads the history, shows unknown and sends nothing, again on a repeat; only --retry delivers again, under a new nonce', posixOnly, async () => {
+  const p = project('ledger-unknown')
+  begin(p)
+  const r1 = p.commit()
+  const dev = harness('ledger-unknown-dev')
+  const d = await crashMidTurn(p, dev.next(handoff(r1), '--slow-ms', '60000'), dev)
+  const r = await dispatch({ ...ctx(p), agent: dev.next(handoff(r1)), timeoutMs: 10_000 })
+  assert.equal(r.outcome, 'unknown', r.reason)
+  assert.equal(r.nonce, d.nonce)
+  assert.match(r.reason, /no reply with/)
+  const repeat = await dispatch({ ...ctx(p), agent: dev.next(handoff(r1)), timeoutMs: 10_000 })
+  assert.equal(repeat.outcome, 'unknown')
+  assert.equal(asked(dev).length, 1, 'nothing was resent')
+  assert.deepEqual(deliveries(p).map((x) => x.state), ['unknown'])
+
+  const proc = cliDispatch(p, dev.next(handoff(r1)), '--retry')
+  let out = ''
+  proc.stdout.on('data', (x) => { out += x })
+  await exited(proc)
+  const retried = JSON.parse(out)
+  assert.equal(retried.outcome, 'applied', out)
+  assert.equal(retried.assignment, d.assignment)
+  assert.notEqual(retried.nonce, d.nonce)
+  assert.equal(asked(dev, d.nonce).length, 1)
+  assert.equal(asked(dev, retried.nonce).length, 1)
+  assert.deepEqual(deliveries(p).map((x) => [x.nonce, x.state]), [[d.nonce, 'unknown'], [retried.nonce, 'answered']])
+})
+
+test('afox killed between delivery and answer, the reply saved by the agent: the next dispatch resolves it once from the history, with no new prompt', posixOnly, async () => {
+  const p = project('ledger-resolved')
+  begin(p)
+  const r1 = p.commit()
+  const dev = harness('ledger-resolved-dev')
+  const d = await crashMidTurn(p, dev.next(handoff(r1), '--slow-ms', '2000', '--finish-on-hangup'), dev)
+  await until(safely(() => history(dev).some((m) => m.role === 'assistant' && m.text.includes(d.nonce))), 10_000, 'the reply in the agent history')
+  const r = await dispatch({ ...ctx(p), agent: dev.next(handoff(r1)), timeoutMs: 10_000 })
+  assert.equal(r.outcome, 'applied', r.reason)
+  assert.equal(r.recovered, true)
+  assert.equal(r.prompts, 1)
+  assert.equal(r.assignment, d.assignment)
+  assert.equal(r.phase, 'test')
+  assert.equal(asked(dev).length, 1, 'no new prompt')
+  assert.deepEqual(deliveries(p).map((x) => [x.nonce, x.state]), [[d.nonce, 'resolved']])
+
+  const t = await dispatch({ ...ctx(p), agent: harness('ledger-resolved-tester').next(verdict('pass')), timeoutMs: 10_000 })
+  assert.equal(t.outcome, 'applied', t.reason)
+  assert.equal(asked(dev).length, 1, 'resolved once: the next dispatch went to the next stage')
+  assert.deepEqual(deliveries(p).map((x) => x.state), ['resolved', 'answered'])
 })

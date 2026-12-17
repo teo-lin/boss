@@ -216,6 +216,7 @@ export function openWorker({ command, cwd, killGraceMs = 2_000, onSpawn, beforeS
   let stopping = null
   let collecting = null // the session whose turn is running; text outside a turn is never a reply
   let dropped = 0
+  let replay = null // set while history() reads a session/load replay
   let retired = null
   // pinned: Node holds the child's process handle until its exit is handled, and stopTree is synchronous, so the PID cannot be reused meanwhile.
   const signal = (sig) => { const left = stopProblems(stopTree(p.pid, sig, { pinned: true })); if (left) notStopped.push(left) }
@@ -257,7 +258,11 @@ export function openWorker({ command, cwd, killGraceMs = 2_000, onSpawn, beforeS
       }
       else if (m.method === 'session/update' && m.params?.update?.sessionUpdate === 'agent_message_chunk') {
         if (collecting && m.params.sessionId === collecting) text += m.params.update.content?.text ?? ''
+        else if (replay && m.params.sessionId === replay.id) replay.add('agent', m.params.update.content?.text ?? '')
         else dropped++
+      }
+      else if (m.method === 'session/update' && m.params?.update?.sessionUpdate === 'user_message_chunk' && replay && m.params.sessionId === replay.id) {
+        replay.add('user', m.params.update.content?.text ?? '')
       }
     }
   })
@@ -333,6 +338,23 @@ export function openWorker({ command, cwd, killGraceMs = 2_000, onSpawn, beforeS
     }
   }
 
+  // Reads a saved session through session/load and sends no prompt; the worker takes no turn after it.
+  async function history(sessionId, { timeoutMs = 30_000 } = {}) {
+    retired ??= 'it was opened only to read a session history'
+    const init = await request('initialize', { protocolVersion: 1, clientCapabilities: {} })
+    if (init.error) return { unavailable: gone ?? `initialize failed: ${init.error.message}` }
+    if (!init.result?.agentCapabilities?.loadSession) return { unavailable: 'the agent does not offer session/load, so its history cannot be read' }
+    const messages = []
+    replay = { id: sessionId, add: (role, t) => { if (messages.at(-1)?.role === role) messages.at(-1).text += t; else messages.push({ role, text: t }) } }
+    let timer
+    const late = new Promise((res) => { timer = setTimeout(() => res({ error: { message: `no answer within ${timeoutMs} ms` } }), timeoutMs) })
+    const r = await Promise.race([request('session/load', { sessionId, cwd, mcpServers: [] }), late])
+    clearTimeout(timer)
+    replay = null
+    if (r.error) return { unavailable: gone ?? `session/load failed: ${r.error.message}` }
+    return { messages }
+  }
+
   function stop() {
     return (stopping ??= new Promise((resolve) => {
       try { beforeStop?.() } catch {}
@@ -345,7 +367,7 @@ export function openWorker({ command, cwd, killGraceMs = 2_000, onSpawn, beforeS
     }))
   }
 
-  return { pid: p.pid, running, prompt, cancel, stop, reusable: () => !retired, dropped: () => dropped }
+  return { pid: p.pid, running, prompt, cancel, history, stop, reusable: () => !retired, dropped: () => dropped }
 }
 
 export async function askOnce({ command, cwd, prompt, timeoutMs = 120_000, killGraceMs = 2_000, onSpawn, beforeStop }) {
