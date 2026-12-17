@@ -1,0 +1,27 @@
+qualify/kandev-bookshelf.mjs
+  s_f58c0d0d350d46::t_968539d7ea58f2 382
+  s_f58c0d0d350d46::t_006cbb08844d26 420-436
+qualify/kandev-lib.mjs
+  s_f58c0d0d350d46::t_2439d7a8963312 143
+  s_f58c0d0d350d46::t_e452a49552872e 168
+  s_f58c0d0d350d46::t_4c0cbe4311341a 46,50-59,63
+  s_f58c0d0d350d46::t_e062f79e908ff3 105
+  s_f58c0d0d350d46::t_179fab93448e44 12
+  s_f58c0d0d350d46::t_01e1c38f68705c 161-162,164-165,167
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "63a7a276c9ef34b37cb779b896c9edacaad8cb8e",
+  "prompts": {},
+  "sessions": {
+    "s_f58c0d0d350d46": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "b586cf46-75de-4fd7-a017-c2ba9e0fa67e",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "teolin <85103697+teo-lin@users.noreply.github.com>"
+    }
+  }
+}
