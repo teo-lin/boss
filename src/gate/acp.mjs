@@ -295,6 +295,7 @@ export function openWorker({ command, cwd, killGraceMs = 2_000, onSpawn, beforeS
     try { children = afterCancel?.() ?? {} } catch (e) { children = { afterCancelFailed: e.message, restart: 'the processes the turn started could not be checked' } }
     if (stopReason !== 'cancelled') retired ??= 'its cancel was not acknowledged, so the turn may still be running'
     else if (children.restart) retired ??= children.restart
+    else if (children.notStopped?.length || children.maybeEscaped?.length) retired ??= 'the cancel left processes it could not stop or link to the worker'
     return { stopReason, acknowledged: stopReason === 'cancelled', ...children, ...(retired ? { reusable: false, retired } : { reusable: true }) }
   }
 

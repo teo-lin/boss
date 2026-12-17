@@ -495,7 +495,7 @@ export function startWorker(ctx, { agent, cwd = ctx.repo, assignment = null, kil
 
 // --- named workers: one ACP session per ticket and role, or per role for those that span tickets ---
 export const PERSISTENT_ROLES = Object.freeze(['ORCHESTRATOR', 'ARCHITECT'])
-const STATE_DIRS = ['HOME', 'CODEX_HOME', 'GOOSE_PATH_ROOT', 'XDG_DATA_HOME'] // where harnesses keep their sessions
+const STATE_DIRS = ['HOME', 'USERPROFILE', 'CODEX_HOME', 'CLAUDE_CONFIG_DIR', 'GOOSE_PATH_ROOT', 'XDG_DATA_HOME'] // where harnesses keep their sessions
 
 const sessionRecords = (records, role) => records.filter((r) => r.kind === 'action' && r.action === 'session' && r.ok === true && r.role === role && typeof r.sessionId === 'string')
 
@@ -516,7 +516,7 @@ function persistentSessions(ctx, role) {
 }
 
 // The session to resume: only one opened with the same harness command, cwd and state folders, else a new one.
-export function namedSession(ctx, role, { agent, cwd = ctx.repo, env = process.env }, records = load(ctx).records) {
+export function namedSession(ctx, role, { agent, cwd = ctx.repo, env = process.env }, records = anchoredRecords(load(ctx))) {
   const scope = PERSISTENT_ROLES.includes(role) ? 'role' : 'ticket'
   const binding = { harness: agent, cwd, home: Object.fromEntries(STATE_DIRS.filter((k) => env[k]).map((k) => [k, env[k]])) }
   const { found, skipped } = scope === 'role' ? persistentSessions(ctx, role) : { found: sessionRecords(records, role), skipped: [] }
@@ -525,6 +525,9 @@ export function namedSession(ctx, role, { agent, cwd = ctx.repo, env = process.e
   const same = last && JSON.stringify([last.harness, last.cwd, last.home]) === JSON.stringify([binding.harness, binding.cwd, binding.home])
   return { scope, binding, resume: same ? { sessionId: last.sessionId } : null }
 }
+
+// A line after the anchored head may be forged, so it never picks a session or a nonce.
+const anchoredRecords = ({ records, unanchored }) => records.slice(0, records.length - unanchored)
 
 // In the ticket's hash-chained log, before the first prompt, so a restarted afox can resume the session.
 export function logSession(ctx, role, named, info, extra = {}) {
@@ -541,8 +544,10 @@ export async function dispatch({ repo, ticket, bdArgs = [], agent, timeoutMs, ki
   const { stopped: leftovers, refused, notStopped } = reap(ctx)
   const reaped = { leftovers, ...(refused.length ? { refusedWorkerFiles: refused } : {}) }
   const notStoppedOut = () => (notStopped.length ? { notStopped } : {})
-  let { records, state } = load(ctx)
-  if (lastClose(records)?.intent === true) { withLog(ctx, () => {}); ({ records, state } = load(ctx)) } // re-opens a gate an interrupted close resolved
+  let loaded = load(ctx)
+  if (lastClose(loaded.records)?.intent === true) { withLog(ctx, () => {}); loaded = load(ctx) } // re-opens a gate an interrupted close resolved
+  const { records, state } = loaded
+  const anchored = anchoredRecords(loaded)
   const need = needs(state)
   if (!need) return { outcome: 'closed', decision: state.decision, ...reaped, ...notStoppedOut() }
   if (need.blocked) return { outcome: 'blocked', reason: need.blocked, ...reaped, ...notStoppedOut() }
@@ -552,7 +557,7 @@ export async function dispatch({ repo, ticket, bdArgs = [], agent, timeoutMs, ki
   let a
   if (waiting && !spent) {
     a = state.assignments[waiting]
-    if (deliveredBefore(records, waiting)) {
+    if (deliveredBefore(anchored, waiting)) {
       const r = record(ctx, { type: 'redeliver', assignmentId: waiting, nonce: token('NONCE') })
       if (!r.ok) return { outcome: 'rejected', reason: r.reason, ...reaped, ...notStoppedOut() }
       s = r.state
@@ -570,8 +575,8 @@ export async function dispatch({ repo, ticket, bdArgs = [], agent, timeoutMs, ki
     a = r.assignment
   }
   // A new owner after a loss also gets a new session: the old one may be what failed (it repeated a rejected reply).
-  const named = namedSession(ctx, a.role, { agent, cwd: repo }, records)
-  if (a.supersedes && !records.some((r) => r.kind === 'action' && r.action === 'session' && r.assignment === a.id)) named.resume = null
+  const named = namedSession(ctx, a.role, { agent, cwd: repo }, anchored)
+  if (a.supersedes && !anchored.some((r) => r.kind === 'action' && r.action === 'session' && r.assignment === a.id)) named.resume = null
   let opened = null
   const onSession = (info) => { opened = info; logSession(ctx, a.role, named, info, { assignment: a.id, pid: worker.pid }) }
   // One process per assignment; the next one resumes the role's session in a new process, so a cancelled or retired process is never reused.

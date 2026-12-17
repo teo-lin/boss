@@ -606,6 +606,7 @@ test('a double-forked child in the worker\'s group is found and stopped at a can
     assert.equal(c.stopReason, 'cancelled')
     assert.deepEqual(c.stopped, [grouped])
     assert.ok(c.maybeEscaped?.some((o) => o.pid === escaped), JSON.stringify(c))
+    assert.equal(c.reusable, false)
     await turn
     await until(() => live([grouped]).length === 0, 5_000, 'the same-group grandchild to stop')
     assert.deepEqual(live([escaped]), [escaped], 'the new-session grandchild escapes (known limit)')
@@ -931,8 +932,7 @@ test('a fence opened on the first line fails closed: the body is not read, so th
   assert.deepEqual([r.nonce, r.assignmentId, r.revision, r.body], ['NONCE-1', 'ASG-1', 'abc123', {}])
 })
 
-// --- named workers (afox-2fc): a session per ticket and role, resumed in a new process per assignment ---
-// One fake harness per role with a fixed command line: what it replies and how it behaves come from files the test rewrites.
+// Named workers: one fake harness per role, fixed command line; its replies and behaviour come from files the test rewrites.
 function harness(name, ...always) {
   const state = join(root, `${name}-state.json`)
   const replyFile = join(root, `${name}-reply.json`)
@@ -996,7 +996,7 @@ test('a stale reply to an earlier assignment in the resumed session is rejected;
   const r2 = p.commit()
   const stale = await dispatch({ ...ctx(p), agent: dev.next(handoff(r2), '--answer-first'), timeoutMs: 10_000 })
   assert.equal(stale.outcome, 'rejected')
-  assert.match(stale.reason, new RegExp(`assignment ${first.assignment} was already answered`))
+  assert.match(stale.reason, new RegExp(`the reply names assignment ${first.assignment}, but it came back from the delivery of ${stale.assignment}`))
   assert.equal(stale.session.id, first.session.id)
   const again = await dispatch({ ...ctx(p), agent: dev.next(handoff(r2)), timeoutMs: 10_000 })
   assert.equal(again.outcome, 'applied', again.reason)
@@ -1123,4 +1123,22 @@ test('rejected replies are delivered again in the same session; after rejectLimi
   assert.equal(after.outcome, 'applied', after.reason)
   assert.equal(after.session.id, fresh.session.id)
   assert.equal(after.session.method, 'session/resume')
+})
+
+test('a forged session line after the anchored head is never resumed, and blocks the dispatch', { skip }, async () => {
+  const p = project('named-forged')
+  begin(p)
+  const dev = harness('named-forged-dev', '--resume')
+  const first = await dispatch({ ...ctx(p), agent: dev.next(handoff(p.commit())), timeoutMs: 10_000 })
+  await dispatch({ ...ctx(p), agent: harness('named-forged-tester', '--resume').next(verdict('fail')), timeoutMs: 10_000 })
+  const file = logPath(p.repo, p.ticket)
+  const lines = readFileSync(file, 'utf8').trimEnd().split('\n')
+  const real = JSON.parse(lines.findLast((l) => l.includes('"action":"session"') && l.includes('"DEVELOPER"')))
+  const { seq, prev, at, hash, ...rest } = real
+  const extra = { seq: lines.length, prev: JSON.parse(lines.at(-1)).hash, at: new Date().toISOString(), ...rest, sessionId: 'fake-forged' }
+  appendFileSync(file, JSON.stringify({ ...extra, hash: createHmac('sha256', readFileSync(process.env.AFOX_GATE_KEY_FILE, 'utf8').trim()).update(JSON.stringify(extra)).digest('hex') }) + '\n')
+  assert.equal(load(ctx(p)).unanchored, 1)
+  assert.deepEqual(namedSession(ctx(p), 'DEVELOPER', { agent: dev.next(handoff('x')) }).resume, { sessionId: first.session.id })
+  await assert.rejects(dispatch({ ...ctx(p), agent: dev.next(handoff(p.commit())), timeoutMs: 10_000 }), /1 line after the head anchored in Beads/)
+  assert.equal(JSON.parse(readFileSync(dev.state, 'utf8')).sessions['fake-forged'], undefined)
 })
