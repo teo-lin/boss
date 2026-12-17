@@ -28,6 +28,8 @@
 # hallucinated tool call.
 #
 # Dispatch guard fields (src/gate/guard.mjs; all optional):
+#   agent         names the running ACP agent may report (agentInfo.name), or its
+#                 command may contain; default: the provider's name and bin.
 #   backend       hosted (default) | ollama. A roles file with `local_only: true`
 #                 refuses any role on a hosted provider.
 #   sandbox       true when the harness enforces its own write limits. false

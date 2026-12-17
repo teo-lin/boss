@@ -1444,16 +1444,23 @@ const GUARD_PROVIDERS = `fake:
   bin: node
   models: [fake-model]
   cmd: fake {prompt}
+  agent: [afox-fake-acp]
   sandbox: true
   modes: [read-only]
 open:
   bin: node
   models: [fake-model]
   cmd: open {prompt}
+  agent: [afox-fake-acp]
+codexlike:
+  bin: codex
+  models: [fake-model]
+  cmd: codex {prompt}
 local:
   bin: node
   models: [qwen3:8b]
   cmd: local {prompt}
+  agent: [afox-fake-acp]
   backend: ollama
   prompt_tokens: 5000
 missing:
@@ -1467,7 +1474,7 @@ function guardProfile(head, roles) {
   mkdirSync(dir)
   writeFileSync(join(dir, 'providers.yml'), GUARD_PROVIDERS)
   writeFileSync(join(dir, 'roles.yml'), `repo: .\nconfig_dir: /cfg\n${head}roles:\n${roles.map(([name, provider, more = '']) => `  - name: ${name}\n    provider: ${provider}\n${more}`).join('')}`)
-  return loadFleet(join(dir, 'roles.yml'), undefined, {})
+  return Object.assign(loadFleet(join(dir, 'roles.yml'), undefined, {}), { file: join(dir, 'roles.yml') })
 }
 const LOADED = (context) => ({ ollama: async () => ({ loaded: [{ name: 'qwen3:8b', context }] }), memory: () => { throw new Error('no memory check for a loaded model') } })
 const noPrompt = (h) => assert.equal(existsSync(h.state) ? asked(h).length : 0, 0, 'no prompt on the wire')
@@ -1484,6 +1491,10 @@ test('guard: a local-only profile refuses a session that reports a hosted model,
   noPrompt(dev)
   assert.deepEqual(logged(p, 'delivery'), [], 'no sending line')
   assert.deepEqual(logged(p, 'guard').map((g) => [g.ok, g.at, g.reported.model]), [[false, 'session', 'gpt-5.5']])
+  const silent = await dispatch({ ...ctx(p), agent: dev.next(handoff(r1)), timeoutMs: 10_000, profile, facts: LOADED(32768) })
+  assert.equal(silent.outcome, 'blocked')
+  assert.match(silent.reason, /local-only, and the session reports no model, so a hosted fallback cannot be ruled out/)
+  noPrompt(dev)
   const ok = await dispatch({ ...ctx(p), agent: dev.next(handoff(r1), '--model', 'qwen3:8b'), timeoutMs: 10_000, profile, facts: LOADED(32768) })
   assert.equal(ok.outcome, 'applied', ok.reason)
   assert.equal(ok.assignment, r.assignment, 'the blocked dispatch sent nothing, so the same assignment is delivered')
@@ -1502,6 +1513,11 @@ test('guard: a session that reports a model or an approval mode outside policy i
   const mode = await dispatch({ ...ctx(p), agent: dev.next(handoff(r1), '--model', 'fake-model', '--mode', 'full-access'), timeoutMs: 10_000, profile })
   assert.equal(mode.outcome, 'blocked')
   assert.equal(mode.reason, 'the session runs in mode full-access; fake allows read-only')
+  const noMode = await dispatch({ ...ctx(p), agent: dev.next(handoff(r1), '--model', 'fake-model'), timeoutMs: 10_000, profile })
+  assert.equal(noMode.reason, 'the session reports no mode, and fake must run in read-only')
+  const other = await dispatch({ ...ctx(p), agent: dev.next(handoff(r1), '--model', 'fake-model'), timeoutMs: 10_000, profile: guardProfile('', [['DEVELOPER', 'codexlike']]) })
+  assert.equal(other.outcome, 'blocked')
+  assert.match(other.reason, /the session's agent is afox-fake-acp 0\.1\.0, not codexlike's \(codexlike, codex\)/)
   noPrompt(dev)
   assert.deepEqual(logged(p, 'delivery'), [])
   const ok = await dispatch({ ...ctx(p), agent: dev.next(handoff(r1), '--model', 'fake-model', '--mode', 'read-only'), timeoutMs: 10_000, profile })
@@ -1541,22 +1557,62 @@ test('guard: a ticket at its develop stage runs while the unused TESTER CLI is m
   assert.deepEqual(logged(p, 'guard').map((g) => [g.ok, g.at, g.role]), [[true, 'session', 'DEVELOPER'], [false, 'preflight', 'TESTER']])
 })
 
-test('guard: a worker file outside the allowed set blocks the handoff, and the next dispatch until it is removed', { skip }, async () => {
+test('guard: the write boundary: a new ignored file, a commit in the branch worktree and files left behind block; earlier changes do not', { skip }, async () => {
   const p = project('guard-writes')
   begin(p)
   const r1 = p.commit()
-  const profile = guardProfile('', [['DEVELOPER', 'open', '    writes: [notes/]\n']])
-  const r = await dispatch({ ...ctx(p), agent: worker(handoff(r1), '--write-file', 'stray.txt'), timeoutMs: 10_000, profile })
-  assert.equal(r.outcome, 'blocked', JSON.stringify(r))
-  assert.deepEqual(r.files, ['stray.txt'])
+  writeFileSync(join(p.repo, '.git', 'info', 'exclude'), '*.log\n')
+  writeFileSync(join(p.repo, 'mine.txt'), 'the operator\'s own change, made before the dispatch\n')
+  const profile = guardProfile('', [['DEVELOPER', 'open', '    writes: [./notes/]\n']])
+  assert.deepEqual(profile.roles[0].writes, ['notes'])
+  const ignored = await dispatch({ ...ctx(p), agent: worker(handoff(r1), '--write-file', 'ignored.log'), timeoutMs: 10_000, profile })
+  assert.equal(ignored.outcome, 'blocked', JSON.stringify(ignored))
+  assert.deepEqual(ignored.files, ['ignored.log'])
   assert.equal(stateOf(load(ctx(p)).records).phase, 'develop', 'the handoff is not applied')
   assert.deepEqual(deliveries(p).map((x) => x.state), ['refused'])
   const again = await dispatch({ ...ctx(p), agent: worker(handoff(r1)), timeoutMs: 10_000, profile })
   assert.equal(again.outcome, 'blocked')
-  assert.match(again.reason, /already has changes outside DEVELOPER's write boundary \(stray\.txt\)/)
-  rmSync(join(p.repo, 'stray.txt'))
-  const ok = await dispatch({ ...ctx(p), agent: worker(handoff(r1), '--write-file', 'notes'), timeoutMs: 10_000, profile })
+  assert.match(again.reason, /still there \(ignored\.log\)/)
+  rmSync(join(p.repo, 'ignored.log'))
+  const committed = await dispatch({ ...ctx(p), agent: worker(handoff(r1), '--commit-file', '../guard-writes-work/other.txt'), timeoutMs: 10_000, profile })
+  assert.equal(committed.outcome, 'blocked', JSON.stringify(committed))
+  assert.deepEqual(committed.files, ['work:other.txt'])
+  const tip = sh('git', ['rev-parse', 'work'], p.repo).out
+  const ok = await dispatch({ ...ctx(p), agent: worker(handoff(tip), '--write-file', 'notes'), timeoutMs: 10_000, profile })
   assert.equal(ok.outcome, 'applied', ok.reason)
+})
+
+test('guard: a reply recovered after a crash is write-checked before it is applied, and nothing is sent again', posixOnly, async () => {
+  const p = project('guard-recover')
+  begin(p)
+  const r1 = p.commit()
+  const profile = guardProfile('', [['DEVELOPER', 'open', '    writes: [notes]\n']])
+  const dev = harness('guard-recover-dev')
+  const proc = cliDispatch(p, dev.next(handoff(r1), '--slow-ms', '2000', '--finish-on-hangup', '--write-file', 'stray.txt'), '--profile', profile.file)
+  await until(safely(() => asked(dev).length === 1), 20_000, 'the prompt in the agent history')
+  proc.kill('SIGKILL')
+  await exited(proc)
+  const [d] = deliveries(p)
+  assert.equal(d.state, 'sending')
+  assert.ok(logged(p, 'delivery')[0].writeBase, 'the sending line carries the write base')
+  await until(safely(() => history(dev).some((m) => m.role === 'assistant' && m.text.includes(d.nonce))), 10_000, 'the reply in the agent history')
+  const r = await dispatch({ ...ctx(p), agent: dev.next(handoff(r1)), timeoutMs: 10_000, profile })
+  assert.equal(r.outcome, 'blocked', JSON.stringify(r))
+  assert.equal(r.recovered, true)
+  assert.deepEqual(r.files, ['stray.txt'])
+  assert.deepEqual(deliveries(p).map((x) => x.state), ['refused'])
+  assert.equal(asked(dev).length, 1, 'nothing is sent again')
+})
+
+test('guard: without a profile the dispatch runs, and the log says the policy was not checked', { skip }, async () => {
+  const p = project('guard-none')
+  begin(p)
+  const r1 = p.commit()
+  const r = await dispatch({ ...ctx(p), agent: worker(handoff(r1)), timeoutMs: 10_000 })
+  assert.equal(r.outcome, 'applied', r.reason)
+  const [g] = logged(p, 'guard')
+  assert.equal(g.unchecked, true)
+  assert.match(g.warnings[0], /no policy profile/)
 })
 
 test('guard: a local model load is refused below the memory limit, and a loaded model whose context is too small is refused with the real numbers', { skip }, async () => {

@@ -2,7 +2,7 @@
 
 import { readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, dirname, join, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, posix, resolve, win32 } from 'node:path'
 import { parseDocument } from 'yaml'
 import { z } from 'zod'
 
@@ -11,6 +11,11 @@ export class ConfigError extends Error {}
 // roles.mjs hands fleet.sh one record per line, so a value with a line break would split its record.
 const line = z.string().min(1).refine((s) => !/[\r\n]/.test(s), { message: 'text on one line' })
 
+// A writes: entry names a place inside the checkout: relative, no "..", stored normalised ("./src/" is "src").
+const inside = line
+  .refine((s) => !isAbsolute(s) && !win32.isAbsolute(s) && !s.split(/[\\/]/).includes('..'), { message: 'a path inside the checkout (relative, without ..)' })
+  .transform((s) => posix.normalize(s.replace(/\\/g, '/')).replace(/\/+$/, '') || '.')
+
 const Role = z.strictObject({
   name: line,
   provider: line.optional(),
@@ -18,7 +23,7 @@ const Role = z.strictObject({
   tools: z.string().refine((s) => !/[\r\n]/.test(s), { message: 'text on one line' }).optional(),
   prompt: z.string().optional(),
   // Paths the role may change in its worker's checkout (a prefix, or "." for all); absent means unchecked.
-  writes: z.array(line).optional(),
+  writes: z.array(inside).optional(),
 })
 
 const RolesFile = z.strictObject({
@@ -38,6 +43,8 @@ const Provider = z.strictObject({
   cmd: line.refine((s) => s.includes('{prompt}'), { message: 'a command that contains {prompt}' }),
   tools_flag: line.refine((s) => s.includes('{tools}'), { message: 'a flag that contains {tools}' }).optional(),
   peer: z.string().optional(),
+  // Names the running ACP agent may report (agentInfo.name), or its command may contain; default: the provider's name and bin.
+  agent: z.array(line).min(1).optional(),
   backend: z.enum(['hosted', 'ollama']).default('hosted'),
   sandbox: z.boolean().default(false),
   modes: z.array(line).min(1).optional(),

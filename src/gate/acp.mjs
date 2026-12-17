@@ -294,7 +294,7 @@ export function openWorker({ command, cwd, killGraceMs = 2_000, onSpawn, beforeS
     if (s.error) return { lost: gone ?? `session/new failed: ${s.error.message}` }
     return opened({ sessionId: s.result.sessionId, method: 'session/new', reported: reported(init, s.result), ...(resumeFailed ? { resumeFailed, previous: resume.sessionId } : {}) })
   })())
-  const opened = (info) => { onSession?.(info); return info }
+  const opened = async (info) => { await onSession?.(info); return info }
   // What the agent says it runs, for the dispatch guard: raw, so a harness that reports more is not cut short here.
   const reported = (init, res) => ({ agentInfo: init.result?.agentInfo ?? null, models: res?.models ?? null, modes: res?.modes ?? null, configOptions: res?.configOptions ?? null })
 

@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url'
 import { descendants, openWorker, orphans, startedAt, startTimes, stopProblems, stopProcess, stopTree } from './acp.mjs'
 import { POLICY, apply, canClose, createTicket, mergeCheck, needs, replay } from './gate.mjs'
 import { loadFleet } from '../config/config.mjs'
-import { HOST_FACTS, gather, outsideWrites, preflight, rolePolicy, sessionCheck } from './guard.mjs'
+import { HOST_FACTS, gather, preflight, rolePolicy, sessionCheck, writeCheck } from './guard.mjs'
 
 // --- processes ------------------------------------------------------------------
 function run(cmd, args, cwd) {
@@ -602,7 +602,7 @@ export function ownerLive(owner, nonce) {
 }
 
 // The dispatch that sent d died before its outcome was logged: read the agent's saved history, never prompt again.
-async function recoverDelivery(ctx, d, s, a, anchored, { agent, killGraceMs, cancelGraceMs, timeoutMs }) {
+async function recoverDelivery(ctx, d, s, a, anchored, { agent, killGraceMs, cancelGraceMs, timeoutMs, profile, host }) {
   const elsewhere = { outcome: 'in-flight', assignment: a.id, nonce: d.nonce, reason: 'another dispatch settled this delivery first' }
   // Under the lock, only while d is still the open delivery: a second recovery must not settle it again.
   const settle = (lines) => withLog(ctx, ({ records, append }) => {
@@ -631,6 +631,11 @@ async function recoverDelivery(ctx, d, s, a, anchored, { agent, killGraceMs, can
   if (!found.reply) return { ...unknown(`the prompt reached the agent; no reply with ${d.nonce} follows it before the next prompt`), ...left }
   let report = { ...parseReply(found.reply, s), delivery: a.id }
   if (['develop', 'dispose'].includes(a.stage)) report = normalise(ctx.repo, report)
+  const refusal = writeRefusal(profile, a.role, d.writeBase, producedBy(a, report), ctx.repo, host)
+  if (refusal) {
+    if (!settle(() => [refusalLine(a, refusal, { recovered: true })])) return { ...elsewhere, ...left }
+    return { outcome: 'blocked', recovered: true, assignment: a.id, nonce: d.nonce, reason: refusal.reason, files: refusal.files, ...left }
+  }
   let res
   const done = settle((records) => {
     res = apply(stateOf(records), report)
@@ -642,6 +647,21 @@ async function recoverDelivery(ctx, d, s, a, anchored, { agent, killGraceMs, can
   if (!done) return { ...elsewhere, ...left }
   return { outcome: res.ok ? 'applied' : 'rejected', recovered: true, prompts: found.prompts, assignment: a.id, nonce: d.nonce, reason: res.reason, phase: res.state.phase, ...left }
 }
+
+// A reply whose worker wrote outside its role's writes: is not applied; null when it may be applied.
+function writeRefusal(profile, role, base, revision, repo, host) {
+  const writes = profile && rolePolicy(profile, role)?.writes
+  if (!writes) return null
+  const cannot = (why) => ({ reason: `${why}, so ${role}'s write boundary cannot be checked and its reply is not applied`, files: [], dirty: [] })
+  if (!base) return cannot('no write base was recorded for this delivery')
+  const v = writeCheck(base, writes, revision, repo, host)
+  if (v.error) return cannot(v.error)
+  if (!v.files.length) return null
+  return { reason: `the worker left changes outside ${role}'s write boundary (${writes.join(', ')}): ${v.files.join(', ')}; its reply is not applied, and the next dispatch waits until they are committed or removed`, files: v.files, dirty: v.dirty }
+}
+// Only DEVELOPER's stages hand off a revision they made; a reviewing stage names one it was given.
+const producedBy = (a, report) => (['develop', 'dispose'].includes(a.stage) ? report.revision : null)
+const refusalLine = (a, r, extra = {}) => ({ kind: 'action', action: 'dispatch', ok: false, refused: 'write boundary', assignment: a.id, files: r.files, dirty: r.dirty, reason: r.reason, ...extra })
 
 const tick = (ms) => new Promise((res) => setTimeout(res, ms))
 
@@ -679,18 +699,20 @@ export async function dispatch({ repo, ticket, bdArgs = [], agent, timeoutMs, ki
     const files = blockedBy.length ? { refusedWorkerFiles: blockedBy, clear: 'check that no worker of this ticket still runs, then remove these files' } : {}
     return { outcome: 'in-flight', assignment: waiting, nonce: open.nonce, reason: 'a worker of an earlier dispatch could not be stopped or checked (notStopped, or a .refused worker file)', ...reaped, ...files, ...notStoppedOut() }
   }
+  const host = { ...HOST_FACTS, ...facts }
   if (open?.state === 'sending') {
     const owner = open.owner ?? {}
     if (ownerLive(owner, open.nonce)) return { outcome: 'in-flight', assignment: waiting, nonce: open.nonce, owner, ...reaped, ...notStoppedOut() }
-    const { notStopped: more, ...shown } = await recoverDelivery(ctx, open, state, state.assignments[waiting], anchored, { agent, killGraceMs, cancelGraceMs, timeoutMs })
+    const { notStopped: more, ...shown } = await recoverDelivery(ctx, open, state, state.assignments[waiting], anchored, { agent, killGraceMs, cancelGraceMs, timeoutMs, profile, host })
     notStopped.push(...more)
     return { ...shown, ...reaped, ...notStoppedOut() }
   }
   if (open?.state === 'unknown' && !retry) return { outcome: 'unknown', assignment: waiting, nonce: open.nonce, reason: open.reason, retry: 'dispatch --retry delivers it again under a new nonce', ...reaped, ...notStoppedOut() }
   // Before any assignment or worker: a brief of the same length stands in for the real one in the size estimate.
-  const host = { ...HOST_FACTS, ...facts }
   const draft = brief(state, { id: 'ASG-00000000', nonce: 'NONCE-00000000', role: need.role, stage: need.stage, revision: need.revision })
-  const before = preflight({ profile, role: need.role, command: agent, brief: draft, facts: await gather({ profile, role: need.role, command: agent, cwd: repo }, host) })
+  const lastRefusal = anchored.findLast((r) => r.kind === 'action' && r.action === 'dispatch' && r.refused === 'write boundary')
+  const known = await gather({ profile, role: need.role, command: agent, cwd: repo, branch: startOf(records)?.branch, refused: lastRefusal?.dirty }, host)
+  const before = preflight({ profile, role: need.role, command: agent, brief: draft, facts: known })
   if (!before.ok) {
     withLog(ctx, ({ append }) => append({ kind: 'action', action: 'guard', ok: false, at: 'preflight', role: need.role, stage: need.stage, blocked: before.block, warnings: before.warn }))
     return { outcome: 'blocked', reason: before.block.join('; '), guard: { blocked: before.block, warnings: before.warn }, ...reaped, ...notStoppedOut() }
@@ -734,9 +756,13 @@ export async function dispatch({ repo, ticket, bdArgs = [], agent, timeoutMs, ki
   let busy = null
   let guardStop = null
   let checked = null
-  const onSession = (info) => {
+  const text = brief(s, a)
+  const policy = profile && rolePolicy(profile, a.role)
+  const onSession = async (info) => {
     if (over) return // a session/new answer after the dispatch gave up: the prompt is never sent
-    checked = sessionCheck({ profile, role: a.role, reported: info.reported })
+    const ollamaNow = policy?.backend === 'ollama' ? await host.ollama() : null
+    if (over) return
+    checked = sessionCheck({ profile, role: a.role, reported: info.reported, command: agent, brief: text, ollama: ollamaNow })
     const warnings = [...before.warn, ...checked.warn]
     // Under the lock, before session/prompt: another dispatch may have sent this assignment, or given it a new nonce, since our load.
     withLog(ctx, ({ records, append }) => {
@@ -746,13 +772,13 @@ export async function dispatch({ repo, ticket, bdArgs = [], agent, timeoutMs, ki
         busy = { outcome: 'in-flight', assignment: a.id, nonce: other?.nonce ?? now?.nonce ?? a.nonce, reason: other ? 'another dispatch is delivering this assignment' : 'another dispatch gave this assignment a new nonce or owner' }
         throw new Error(busy.reason)
       }
-      if (profile) append({ kind: 'action', action: 'guard', ok: checked.ok, at: 'session', role: a.role, assignment: a.id, sessionId: info.sessionId, reported: checked.reported, ...(checked.ok ? {} : { blocked: checked.block }), warnings })
+      append({ kind: 'action', action: 'guard', ok: checked.ok, at: 'session', ...(profile ? {} : { unchecked: true }), role: a.role, assignment: a.id, sessionId: info.sessionId, reported: checked.reported, ...(checked.ok ? {} : { blocked: checked.block }), warnings })
       if (!checked.ok) {
         guardStop = { outcome: 'blocked', assignment: a.id, reason: checked.block.join('; '), guard: { blocked: checked.block, warnings, reported: checked.reported } }
         throw new Error(guardStop.reason)
       }
       append(sessionLine(a.role, named, info, { assignment: a.id, pid: worker.pid }))
-      append({ kind: 'action', action: 'delivery', state: 'sending', ticket: s.ticket, attempt: s.attempt, role: a.role, assignment: a.id, nonce: a.nonce, revision: a.revision ?? null, sessionId: info.sessionId, owner: self() })
+      append({ kind: 'action', action: 'delivery', state: 'sending', ticket: s.ticket, attempt: s.attempt, role: a.role, assignment: a.id, nonce: a.nonce, revision: a.revision ?? null, sessionId: info.sessionId, owner: self(), ...(known.base ? { writeBase: known.base } : {}) })
     })
     opened = info
     inFlightHere.add(a.nonce)
@@ -763,7 +789,7 @@ export async function dispatch({ repo, ticket, bdArgs = [], agent, timeoutMs, ki
   let reply
   let ended
   try {
-    reply = await worker.prompt(brief(s, a), { timeoutMs, signal })
+    reply = await worker.prompt(text, { timeoutMs, signal })
   } catch (e) {
     if (!busy && !guardStop) throw e
   } finally {
@@ -792,17 +818,14 @@ export async function dispatch({ repo, ticket, bdArgs = [], agent, timeoutMs, ki
     withLog(ctx, ({ append }) => append({ kind: 'action', action: 'dispatch', ok: false, lost: true, assignment: a.id, reason: reply.lost }))
     return { outcome: 'lost', assignment: a.id, nonce: a.nonce, reason: reply.lost, ...session, ...cancel, ...escaped, ...reaped, ...notStoppedOut() }
   }
-  // A harness without a sandbox may write where its prompt said not to: such a reply is not applied.
-  const writes = profile && rolePolicy(profile, a.role)?.writes
-  const changed = writes ? host.changedFiles(repo) : null
-  const outside = changed ? outsideWrites(changed, writes) : []
-  if (outside.length) {
-    const reason = `the worker left changes outside ${a.role}'s write boundary (${writes.join(', ')}): ${outside.join(', ')}; its reply is not applied, and the next dispatch is blocked until they are committed or removed`
-    withLog(ctx, ({ append }) => append({ kind: 'action', action: 'dispatch', ok: false, refused: 'write boundary', assignment: a.id, files: outside, reason }))
-    return { outcome: 'blocked', assignment: a.id, nonce: a.nonce, reason, files: outside, ...session, ...guard, ...escaped, ...reaped, ...notStoppedOut() }
-  }
   let report = { ...parseReply(reply.text, s), delivery: a.id }
   if (['develop', 'dispose'].includes(a.stage)) report = normalise(repo, report)
+  // A harness without a sandbox may write where its prompt said not to: such a reply is not applied.
+  const refusal = writeRefusal(profile, a.role, known.base, producedBy(a, report), repo, host)
+  if (refusal) {
+    withLog(ctx, ({ append }) => append(refusalLine(a, refusal)))
+    return { outcome: 'blocked', assignment: a.id, nonce: a.nonce, reason: refusal.reason, files: refusal.files, ...session, ...guard, ...escaped, ...reaped, ...notStoppedOut() }
+  }
   const res = record(ctx, report)
   return { outcome: res.ok ? 'applied' : 'rejected', assignment: a.id, nonce: a.nonce, reason: res.reason, phase: res.state.phase, ...session, ...guard, ...escaped, ...reaped, ...notStoppedOut() }
 }

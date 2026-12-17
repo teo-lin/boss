@@ -4,7 +4,7 @@ import { test, beforeEach, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -465,7 +465,9 @@ test('setup reinstalls a node_modules whose hashes, versions or files do not mat
   const fresh = () => {
     rmSync(deps, { recursive: true, force: true })
     rmSync(calls, { force: true })
-    for (const f of ['package.json', 'package-lock.json', 'node_modules']) cpSync(join(ROOT, f), join(deps, f), { recursive: true })
+    // dereference: a linked node_modules would be copied as the link, and the damage below would reach the real folder.
+    for (const f of ['package.json', 'package-lock.json', 'node_modules']) cpSync(join(ROOT, f), join(deps, f), { recursive: true, dereference: true })
+    assert.ok(!lstatSync(join(deps, 'node_modules')).isSymbolicLink(), 'the copy of node_modules is a link')
   }
   const run = () => spawnSync('/bin/sh', ['-c', '. "$1/setup/common.sh"; install_node_deps "$2"', 'sh', ROOT, deps],
     { env: { ...process.env, PATH: `${npmDir}:${process.env.PATH}` }, encoding: 'utf8' })

@@ -49,16 +49,17 @@
 //     --model <id>          report this current model in session/new, session/load and session/resume
 //     --mode <id>           report this current session mode (an approval mode) in the same answers
 //     --write-file <path>   per prompt, write this file (relative to the session's cwd), as a harness without a sandbox may
+//     --commit-file <path>  per prompt, write this file (relative to the session's cwd) and commit it in its folder's repository
 //     --flags-file <file>   JSON array of more options, read at start: a test changes them between
 //                           processes while the command line, and so the harness's identity, stays the same
 //
 // A prompt containing NONCE-xxxx (and optionally ASG-xxxx, the ticket and REV-hash) gets a
 // one-line reply with those tokens, like a well-behaved worker. Anything else gets a long tagged reply.
 
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
-import { join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 
 const given = process.argv.slice(2)
 const flagsFile = given.includes('--flags-file') ? given[given.indexOf('--flags-file') + 1] : null
@@ -98,6 +99,7 @@ const cfg = {
   model: opt('model', null),
   mode: opt('mode', null),
   writeFile: opt('write-file', null),
+  commitFile: opt('commit-file', null),
 }
 // What the session says it runs: ACP's models and modes fields, only when a flag sets them.
 const reported = () => ({
@@ -219,6 +221,11 @@ async function handlePrompt(id, { sessionId, prompt }) {
   if (active.has(sessionId)) return fail(id, -32600, 'a prompt is already running in this session')
   if (cfg.exitAfterAccept) { log('note', 'exiting after accepting a prompt'); process.exit(0) }
   if (cfg.writeFile) writeFileSync(join(s.cwd ?? process.cwd(), cfg.writeFile), 'written by the fake agent\n')
+  if (cfg.commitFile) {
+    const file = join(s.cwd ?? process.cwd(), cfg.commitFile)
+    writeFileSync(file, `committed by the fake agent ${Date.now()}\n`)
+    for (const args of [['add', '--', basename(file)], ['commit', '--quiet', '--message', 'fake agent commit']]) spawnSync('git', args, { cwd: dirname(file) })
+  }
 
   const text = promptText(prompt)
   const turn = { seq: nextSeq(), text, cancelled: false }

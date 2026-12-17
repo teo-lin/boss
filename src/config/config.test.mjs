@@ -205,7 +205,10 @@ test('a local-only profile refuses a role on a hosted provider, naming each one'
 })
 
 test('writes and a bad backend are read and named', () => {
-  const f = loadFleet(files({ roles: ROLES.replace('    prompt: |', '    writes: [src/, notes.md]\n    prompt: |') }), undefined, {})
-  assert.deepEqual(f.roles[0].writes, ['src/', 'notes.md'])
+  const f = loadFleet(files({ roles: ROLES.replace('    prompt: |', '    writes: [src/, ./notes.md, ., a//b/./c]\n    prompt: |') }), undefined, {})
+  assert.deepEqual(f.roles[0].writes, ['src', 'notes.md', '.', 'a/b/c'])
+  for (const bad of ['../up', '/etc', 'src/../../x', 'C:\\\\x']) {
+    fails({ roles: ROLES.replace('    prompt: |', `    writes: ['${bad}']\n    prompt: |`) }, /field "writes\[0\]": expected a path inside the checkout \(relative, without \.\.\)/)
+  }
   fails({ providers: `${PROVIDERS}  backend: cloud\n` }, /^providers\.yml: provider "bot": field "backend": expected one of hosted, ollama, got "cloud"$/m)
 })
