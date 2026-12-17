@@ -1732,7 +1732,7 @@ Two things this decision does **not** rest on: row 3 was never tried through Kan
 
 **9. What would reverse it**
 
-- **→ Integrate with Kandev** if direct ACP fails a check that Kandev passes and the fix costs more than the Kandev wiring. Examples: Claude cannot resume a named session over ACP; process stop on Windows cannot be made reliable without a large native helper. **Codex: not fired.** Checked 17 December (afox-9ag, item 11): Codex resumes a session over ACP after its process exits, 5 of 5. The app server fallback was not needed.
+- **→ Integrate with Kandev** if direct ACP fails a check that Kandev passes and the fix costs more than the Kandev wiring. Examples: Claude cannot resume a named session over ACP; process stop on Windows cannot be made reliable without a large native helper. **Codex: not fired.** Checked 17 December (afox-9ag, item 11): Codex resumes a session over ACP after its process exits, 5 of 5; a control without resume did not recall the first turn. The app server fallback was not needed. Limits: 5 runs, one model (`gpt-6-luna` low), Codex 0.178.0 / codex-acp 2.14.1, macOS only, one shared `CODEX_HOME`. Codex ran with approval `on-request` although `config.toml` sets `never` (the same gap as in item 3).
 - **→ Integrate with Kandev** if upstream fixes the late-output misfiling, lets a task run without its 47 tools, and stops worker children on cancel and stop. Then re-run rows 1 and 3 through Kandev with the gate service as the authority.
 - **Reason 3 weakens** if a Kandev agent profile can already turn off its 47 tools (not checked). Then prompt size is a setup issue, and only reasons 1, 2 and 5 remain.
 - **→ Integrate** if the team needs a shared web UI or more than three harnesses before M4. **ASSUMPTION:** the first release does not need them.
@@ -1744,7 +1744,7 @@ Two things this decision does **not** rest on: row 3 was never tried through Kan
 
 **In the first release** (Goose and Codex, headless, macOS first), in this order:
 
-1. **Codex resume check (M1, first): met** (afox-9ag, item 11). `session/load` of a Codex session over codex-acp after its process exits: same thread and correct nonce 3 of 3, plus 1 of 1 after a hard kill; `session/resume` 1 of 1. The app server fallback was not needed. The first reversal check (item 9) did not fire.
+1. **Codex resume check (M1, first): met** (afox-9ag, item 11). `session/load` of a Codex session over codex-acp after its process exits: same thread and correct nonce 3 of 3, plus 1 of 1 after a hard kill; `session/resume` 1 of 1. The app server fallback was not needed. The first reversal check (item 9) did not fire. Limits: 5 runs, one model (`gpt-6-luna` low), Codex 0.178.0 / codex-acp 2.14.1, macOS only, one shared `CODEX_HOME`.
 2. **Mid-turn cancel and child stop (M1):** ACP `session/cancel`, then stop every process the worker started.
 3. **Named workers (M1):** a per-ticket ACP session for DEVELOPER, TESTER and REVIEWER, resumed by `session/load`; ORCHESTRATOR and ARCHITECT persist.
 4. **The assignment ledger (M1):** ticket, attempt, assignment ID, nonce, revision, native session ID, delivery state. Stored as JSON lines beside the gate's log, with the same hash chain; row 2's stand-in ledger is the design.
@@ -1764,7 +1764,7 @@ Two things this decision does **not** rest on: row 3 was never tried through Kan
 
 **11. Codex resume check, result (afox-9ag, 17 December 2026): met. The first reversal trigger did not fire.**
 
-- **Setup:** `qualify/codex-resume.mjs`, a small ACP client (not the gate's), raw traffic recorded by `qualify/acp-recorder.mjs`. Codex CLI 0.178.0 behind `@agentclientprotocol/codex-acp` 2.14.1, installed in the worktree only. Existing ChatGPT login, linked into a throwaway `CODEX_HOME` and unlinked after each call. Reported model `gpt-6-luna[low]`, sandbox `read-only`, one disposable repository per run, no tools used.
+- **Setup:** `qualify/codex-resume.mjs`, a small ACP client (not the gate's), raw traffic recorded by `qualify/acp-recorder.mjs`. Codex CLI 0.178.0 behind `@agentclientprotocol/codex-acp` 2.14.1, installed in the worktree only. Existing ChatGPT login, linked into a throwaway `CODEX_HOME` (one for all runs) and unlinked after each probe invocation (after each run since fix round 1). Reported model `gpt-6-luna[low]`, sandbox `read-only`, one disposable repository per run, no tools used.
 - **What `initialize` advertises:** `loadSession: true`, and `sessionCapabilities` with `resume`, `list`, `close`, `delete` and `fork`.
 - **Sequence per run:** process A: `session/new`, turn 1 "remember codeword CW…, compute x × y, reply `NONCE-1 ASG product`". Stop A: stdin closed, SIGTERM to the process group, SIGKILL after 5 s (run 4: SIGKILL at once). Start process B, `initialize`, then `session/load` (or `session/resume`) of the same session ID. Turn 2: "Correction: reply `NONCE-2 ASG <codeword> <product>`". Turn 2 does not contain the codeword or the product, so a correct reply shows that the model has turn 1. The same thread is also checked in Codex's own record: one rollout file per run, named with the ACP session ID, holds both nonces.
 
@@ -1775,10 +1775,14 @@ Two things this decision does **not** rest on: row 3 was never tried through Kan
 | 3 | SIGTERM, exit 1 | `session/load` | yes | yes | yes | 0 |
 | 4 | SIGKILL | `session/load` | yes | yes | yes | 0 |
 | 5 | SIGTERM, exit 1 | `session/resume` | yes | yes | yes | 0 |
+| 6 (control) | SIGTERM, exit 1 | `session/new`, no resume | no | no: codeword not recalled, new rollout | yes | 0 |
 
-- Turn 1 was exact in 5 of 5. Process B kept the session title that A generated.
-- **Cost:** 10 Codex turns, 130,061 tokens (rollout totals, about 25,000 per run). **ASSUMPTION:** codex-acp also makes one small title-generation call per new session (5 in total); it is not in the rollouts, so it is not counted.
-- **Not done:** the Codex app server, because ACP worked. The approval mode that Codex actually used was not checked.
+- Turn 1 was exact in 5 of 5. On `session/load`, process B sent again the session title that A generated; on `session/resume` (run 5) it sent no title.
+- **Negative control (run 6, fix round 1):** the same flow and the same `CODEX_HOME` (which holds a memories file), but process B sends `session/new` in place of a resume. Process B replied with the new nonce and "I don't have the codeword or computed product in this conversation"; the codeword was not recalled, and the reply went to a new rollout file. So the resume, not Codex memory, carried turn 1 in runs 1 to 5.
+- **Verdict per run:** the probe now prints one line per run (PASS only if resumed, one rollout file, new nonce correct and both turn-1 facts correct; the control passes only if the codeword is not recalled) and exits non-zero on any FAIL. Runs 1 to 5 ran with the first version of the script; their records were checked against these conditions by hand and by the tester's wire-log check (all PASS). `run-1.json` has the older key `rolloutUserTurns`, which counted the wrong event (0); the rollout of run 1 has 2 turns.
+- **Cost:** 12 Codex turns, 155,134 tokens (rollout totals, about 25,000 per run; control included). **ASSUMPTION:** codex-acp also makes one small title-generation call per new session (7 in total); it is not in the rollouts, so it is not counted.
+- **Approval mode:** every rollout records `approval_policy: on-request`, although the throwaway `config.toml` sets `never`. This is the same gap as item 3's Codex row. No tool was used, so no approval was asked.
+- **Not done:** the Codex app server, because ACP worked.
 
 **What the gate's ACP client needs for resume (input for afox-2fc).** The probe shows these; `src/gate/acp.mjs` is not changed here.
 
@@ -1786,7 +1790,7 @@ Two things this decision does **not** rest on: row 3 was never tried through Kan
 2. Store the `sessionId` from `session/new` in the ledger. For Codex it is also the native thread ID.
 3. Start the new process with the same `CODEX_HOME` and the same `cwd`. Codex keeps the thread under `$CODEX_HOME/sessions`.
 4. Send `session/resume` or `session/load` with `{ sessionId, cwd, mcpServers: [] }` in place of `session/new`, then `session/prompt` as today.
-5. Prefer `session/resume` for Codex: it does not replay the history. `session/load` sends the whole history as `session/update` (`user_message_chunk`, `agent_message_chunk`, `usage_update`) before its own answer. `askOnce` adds every `agent_message_chunk` to the reply, so with `session/load` it must start to collect text only after it sends `session/prompt`. Goose advertises `loadSession`; whether it supports `session/resume` was not checked.
+5. Prefer `session/resume` for Codex: it does not replay the history. `session/load` sends the whole history as `session/update` (`user_message_chunk`, `agent_message_chunk`) before its own answer, and a `usage_update` just after it. `askOnce` adds every `agent_message_chunk` to the reply, so with `session/load` it must start to collect text only after it sends `session/prompt`. Goose advertises `loadSession`; whether it supports `session/resume` was not checked.
 6. The gate's present stop sequence (stdin closed, SIGTERM, then SIGKILL to the group) does not prevent a resume.
 
 ### M1 — A lazy, headless run with one writer

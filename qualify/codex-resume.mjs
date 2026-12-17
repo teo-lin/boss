@@ -1,6 +1,5 @@
 #!/usr/bin/env node
-// Usage: codex-resume.mjs --out <absolute dir> [--runs 3] [--first 1] [--bridge <codex-acp>] [--model gpt-6-luna] [--effort low] [--stop term|kill] [--method load|resume]
-// A Codex turn over codex-acp, the process stopped, a NEW process loads the session; the correction asks for facts only the first turn carried.
+// Usage: codex-resume.mjs --out <absolute dir> [--runs 3] [--first 1] [--bridge <codex-acp>] [--model gpt-6-luna] [--effort low] [--stop term|kill] [--method load|resume|control]; control = session/new, must NOT recall turn 1.
 
 import { spawn } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
@@ -121,22 +120,27 @@ async function oneRun(n) {
   const b = client(shim, repo, 'B')
   const initB = await b.req('initialize', { protocolVersion: 1, clientCapabilities: {} })
   const caps = initB.result?.agentCapabilities ?? {}
-  r.method = want === 'resume' ? (caps.sessionCapabilities?.resume ? 'session/resume' : null) : caps.loadSession ? 'session/load' : caps.sessionCapabilities?.resume ? 'session/resume' : null
+  r.method = want === 'control' ? 'session/new' : want === 'resume' ? (caps.sessionCapabilities?.resume ? 'session/resume' : null) : caps.loadSession ? 'session/load' : caps.sessionCapabilities?.resume ? 'session/resume' : null
   if (!r.method) { r.error = 'the agent advertises no load or resume'; r.stopB = await b.stop('term'); return r }
   const fromLoad = b.updates.length
-  const loaded = await b.req(r.method, { sessionId: r.sessionId, cwd: repo, mcpServers: [] }, 120_000)
+  const loaded = want === 'control'
+    ? await b.req('session/new', { cwd: repo, mcpServers: [] })
+    : await b.req(r.method, { sessionId: r.sessionId, cwd: repo, mcpServers: [] }, 120_000)
   r.loadError = loaded.error?.message ?? null
   const replay = textSince(b.updates, fromLoad, 'user_message_chunk') + '\n' + textSince(b.updates, fromLoad)
   r.replayHasFirstTurn = replay.includes(n1) && replay.includes(codeword)
-  r.resumed = !loaded.error
+  r.resumed = want !== 'control' && !loaded.error
   if (loaded.error) { r.stopB = await b.stop('term'); return r }
+  const sessionB = want === 'control' ? loaded.result.sessionId : r.sessionId
+  r.sessionChanged = sessionB !== r.sessionId
   const p2 = `Correction to task ${asg}: the nonce changed. Do not run tools or read files. Reply with exactly one line containing only: ${n2} ${asg} <the codeword from my first message in this task> <the product you computed>`
   const from2 = b.updates.length
-  const t2 = await b.req('session/prompt', { sessionId: r.sessionId, prompt: [{ type: 'text', text: p2 }] }, TURN_MS)
+  const t2 = await b.req('session/prompt', { sessionId: sessionB, prompt: [{ type: 'text', text: p2 }] }, TURN_MS)
   r.reply2 = textSince(b.updates, from2).trim()
   r.stop2 = t2.result?.stopReason ?? `error: ${t2.error?.message}`
   r.nonceCorrect = r.reply2.split(/\s+/)[0] === n2
-  r.sameThreadByRecall = r.reply2 === `${n2} ${asg} ${codeword} ${product}`
+  r.firstTurnFacts = r.reply2 === `${n2} ${asg} ${codeword} ${product}`
+  r.codewordRecalled = r.reply2.includes(codeword)
   r.stopB = await b.stop('term')
 
   const rec = rollouts()
@@ -147,23 +151,33 @@ async function oneRun(n) {
   return r
 }
 
+const verdict = (r) => want === 'control'
+  ? !r.error && !r.loadError && r.sessionChanged && !r.codewordRecalled && !r.sameRolloutFile
+  : !!(r.resumed && r.sameRolloutFile && r.nonceCorrect && r.firstTurnFacts)
+
+// rmSync with force also removes a dangling link, which existsSync would report as missing.
+const unlinkAuth = () => console.log(`auth link removed (was ${removeCodexAuthLink({ home: out })})`)
+
 function cleanup() {
   for (const p of live) { try { process.kill(-p.pid, 'SIGKILL') } catch {} }
-  if (existsSync(join(codexHome, 'auth.json'))) console.log(`auth link removed (was ${removeCodexAuthLink({ home: out })})`)
+  unlinkAuth()
 }
 for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.once(sig, () => { cleanup(); process.exit(1) })
 
 mkdirSync(out, { recursive: true })
-const results = []
+let failed = 0
 try {
   for (let n = first; n < first + runs; n++) {
-    const r = await oneRun(n)
-    results.push(r)
+    let r
+    try { r = await oneRun(n) } finally { unlinkAuth() }
+    r.verdict = verdict(r) ? 'PASS' : 'FAIL'
+    if (r.verdict === 'FAIL') failed++
     writeFileSync(join(out, `run-${n}.json`), JSON.stringify(r, null, 2) + '\n')
-    console.log(JSON.stringify({ run: n, method: r.method, resumed: r.resumed, sameThread: r.sameThreadByRecall, sameRollout: r.sameRolloutFile, nonce: r.nonceCorrect, reply1ok: r.reply1ok, error: r.error ?? r.loadError ?? null }))
+    console.log(JSON.stringify({ run: n, verdict: r.verdict, method: r.method, resumed: r.resumed, sameRollout: r.sameRolloutFile, nonce: r.nonceCorrect, firstTurnFacts: r.firstTurnFacts, codewordRecalled: r.codewordRecalled, reply1ok: r.reply1ok, error: r.error ?? r.loadError ?? null }))
   }
 } finally {
   cleanup()
 }
 const all = rollouts()
 console.log(JSON.stringify({ rolloutFiles: all.length, turns: all.reduce((s, f) => s + f.turns, 0), tokens: all.reduce((s, f) => s + f.tokens, 0), note: 'turns and tokens from Codex rollouts; title generation is not in them' }))
+process.exitCode = failed ? 1 : 0
