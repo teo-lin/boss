@@ -1,0 +1,48 @@
+config/roles.local.yml
+  s_f58c0d0d350d46::t_2e2d4ea5735cfa 22-25
+config/providers.yml
+  s_f58c0d0d350d46::t_41f6b4692805f4 69-71,100-103
+  s_f58c0d0d350d46::t_0c33f59267530b 29-39
+src/config/config.mjs
+  s_f58c0d0d350d46::t_9c13c1a03b98fc 20-21,29,41-44,195,198-200
+src/fleet/fleet.test.mjs
+  s_f58c0d0d350d46::t_18e3100579fef7 398
+src/gate/service.test.mjs
+  s_f58c0d0d350d46::t_c202e17d9362c1 14-15,1552
+  s_f58c0d0d350d46::t_25c4d79deff0ec 1441-1551,1553-1576
+PLAN.md
+  s_f58c0d0d350d46::t_f483e496416c52 1751
+  s_f58c0d0d350d46::t_115062a0489f7e 1922-1929
+src/gate/acp.mjs
+  s_f58c0d0d350d46::t_f7ce171dba1ac8 289,295,298-299
+src/gate/guard.mjs
+  s_f58c0d0d350d46::t_57d2923e50da38 1
+  s_f58c0d0d350d46::t_fbdf3d98941781 2-193
+src/config/config.test.mjs
+  s_f58c0d0d350d46::t_233824a1247446 182-211
+  s_f58c0d0d350d46::t_4fe8a5193c1bfe 91
+qualify/fake-acp-agent.mjs
+  s_f58c0d0d350d46::t_32ce376c823708 49-51,61,98-100,102-106,221,332,343,349
+src/gate/service.mjs
+  s_f58c0d0d350d46::t_58ee62ecb397f7 735,751-752,768,777
+  s_f58c0d0d350d46::t_6738b0bd932bb4 12-13,578,661,690-698,736,739-740,749-750,753,759,778,795-803,807,945,947-948,963,992-994
+src/gate/guard.test.mjs
+  s_f58c0d0d350d46::t_51a84dd6adfa34 1-110,112
+  s_f58c0d0d350d46::t_e875ee3ae62f74 111
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "c47343b9963bfab735f42bd9fc22f418cd695fa5",
+  "prompts": {},
+  "sessions": {
+    "s_f58c0d0d350d46": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "b586cf46-75de-4fd7-a017-c2ba9e0fa67e",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "teolin <85103697+teo-lin@users.noreply.github.com>"
+    }
+  }
+}
