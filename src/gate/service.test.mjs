@@ -11,7 +11,8 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { addReplayed, openWorker, startedAt } from './acp.mjs'
 import { POLICY } from './gate.mjs'
-import { anchor, brief, close, confirmAnchor, dispatch, ledger, load, logPath, logSession, merge, namedSession, ownerLive, parseReply, reap, record, reopen, replyIn, start, startWorker, status } from './service.mjs'
+import { anchor, brief, close, confirmAnchor, dispatch, ledger, load, logPath, logSession, merge, namedSession, ownerLive, parseReply, reap, record, reopen, replyIn, start, startWorker, stateOf, status } from './service.mjs'
+import { loadFleet } from '../config/config.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const FAKE = join(HERE, '..', '..', 'qualify', 'fake-acp-agent.mjs')
@@ -1436,4 +1437,140 @@ test('two dispatches that recover the same delivery at once: one records the rep
   assert.equal(reports.length, 1)
   assert.deepEqual(deliveries(p).map((x) => x.state), ['resolved'])
   assert.equal(asked(dev).length, 1)
+})
+
+// --- the dispatch guard: profiles from real roles and providers files -----------------
+const GUARD_PROVIDERS = `fake:
+  bin: node
+  models: [fake-model]
+  cmd: fake {prompt}
+  sandbox: true
+  modes: [read-only]
+open:
+  bin: node
+  models: [fake-model]
+  cmd: open {prompt}
+local:
+  bin: node
+  models: [qwen3:8b]
+  cmd: local {prompt}
+  backend: ollama
+  prompt_tokens: 5000
+missing:
+  bin: afox-no-such-tester-cli
+  models: [m]
+  cmd: missing {prompt}
+`
+let profiles = 0
+function guardProfile(head, roles) {
+  const dir = join(root, `profile-${++profiles}`)
+  mkdirSync(dir)
+  writeFileSync(join(dir, 'providers.yml'), GUARD_PROVIDERS)
+  writeFileSync(join(dir, 'roles.yml'), `repo: .\nconfig_dir: /cfg\n${head}roles:\n${roles.map(([name, provider, more = '']) => `  - name: ${name}\n    provider: ${provider}\n${more}`).join('')}`)
+  return loadFleet(join(dir, 'roles.yml'), undefined, {})
+}
+const LOADED = (context) => ({ ollama: async () => ({ loaded: [{ name: 'qwen3:8b', context }] }), memory: () => { throw new Error('no memory check for a loaded model') } })
+const noPrompt = (h) => assert.equal(existsSync(h.state) ? asked(h).length : 0, 0, 'no prompt on the wire')
+
+test('guard: a local-only profile refuses a session that reports a hosted model, and sends no prompt', { skip }, async () => {
+  const p = project('guard-local')
+  begin(p)
+  const r1 = p.commit()
+  const profile = guardProfile('local_only: true\n', [['DEVELOPER', 'local']])
+  const dev = harness('guard-local-dev')
+  const r = await dispatch({ ...ctx(p), agent: dev.next(handoff(r1), '--model', 'gpt-5.5'), timeoutMs: 10_000, profile, facts: LOADED(32768) })
+  assert.equal(r.outcome, 'blocked', JSON.stringify(r))
+  assert.match(r.reason, /local-only, and the session reports model gpt-5\.5, not a model of local provider local \(qwen3:8b\): a hosted fallback is refused/)
+  noPrompt(dev)
+  assert.deepEqual(logged(p, 'delivery'), [], 'no sending line')
+  assert.deepEqual(logged(p, 'guard').map((g) => [g.ok, g.at, g.reported.model]), [[false, 'session', 'gpt-5.5']])
+  const ok = await dispatch({ ...ctx(p), agent: dev.next(handoff(r1), '--model', 'qwen3:8b'), timeoutMs: 10_000, profile, facts: LOADED(32768) })
+  assert.equal(ok.outcome, 'applied', ok.reason)
+  assert.equal(ok.assignment, r.assignment, 'the blocked dispatch sent nothing, so the same assignment is delivered')
+  assert.equal(ok.guard.reported.model, 'qwen3:8b')
+})
+
+test('guard: a session that reports a model or an approval mode outside policy is blocked before its prompt', { skip }, async () => {
+  const p = project('guard-model')
+  begin(p)
+  const r1 = p.commit()
+  const profile = guardProfile('', [['DEVELOPER', 'fake']])
+  const dev = harness('guard-model-dev')
+  const model = await dispatch({ ...ctx(p), agent: dev.next(handoff(r1), '--model', 'gpt-6.2-astra', '--mode', 'read-only'), timeoutMs: 10_000, profile })
+  assert.equal(model.outcome, 'blocked')
+  assert.equal(model.reason, 'the session reports model gpt-6.2-astra; fake allows fake-model')
+  const mode = await dispatch({ ...ctx(p), agent: dev.next(handoff(r1), '--model', 'fake-model', '--mode', 'full-access'), timeoutMs: 10_000, profile })
+  assert.equal(mode.outcome, 'blocked')
+  assert.equal(mode.reason, 'the session runs in mode full-access; fake allows read-only')
+  noPrompt(dev)
+  assert.deepEqual(logged(p, 'delivery'), [])
+  const ok = await dispatch({ ...ctx(p), agent: dev.next(handoff(r1), '--model', 'fake-model', '--mode', 'read-only'), timeoutMs: 10_000, profile })
+  assert.equal(ok.outcome, 'applied', ok.reason)
+  assert.deepEqual(ok.guard, { warnings: [], reported: { agent: 'afox-fake-acp 0.1.0', model: 'fake-model', mode: 'read-only' } })
+})
+
+test('guard: a prompt-only enforcement gap is shown, and logged, before the prompt is sent', { skip }, async () => {
+  const p = project('guard-gap')
+  begin(p)
+  const r1 = p.commit()
+  const profile = guardProfile('', [['DEVELOPER', 'open']])
+  const shown = []
+  const r = await dispatch({ ...ctx(p), agent: worker(handoff(r1)), timeoutMs: 10_000, profile, onWarn: (w) => shown.push(w) })
+  assert.equal(r.outcome, 'applied', r.reason)
+  const gap = /^open has no sandbox: DEVELOPER's writes are limited by its prompt only/
+  assert.match(shown[0], gap)
+  assert.match(r.guard.warnings[0], gap)
+  const [g] = logged(p, 'guard')
+  const [sending] = logged(p, 'delivery')
+  assert.match(g.warnings[0], gap)
+  assert.ok(g.seq < sending.seq, 'the gap is logged before the sending line')
+})
+
+test('guard: a ticket at its develop stage runs while the unused TESTER CLI is missing; the TESTER dispatch is blocked before any assignment', { skip }, async () => {
+  const p = project('guard-cli')
+  begin(p)
+  const r1 = p.commit()
+  const profile = guardProfile('', [['DEVELOPER', 'fake'], ['TESTER', 'missing']])
+  const r = await dispatch({ ...ctx(p), agent: worker(handoff(r1), '--model', 'fake-model', '--mode', 'read-only'), timeoutMs: 10_000, profile })
+  assert.equal(r.outcome, 'applied', r.reason)
+  assert.equal(r.phase, 'test')
+  const t = await dispatch({ ...ctx(p), agent: ['afox-no-such-tester-cli', 'acp'], timeoutMs: 10_000, profile })
+  assert.equal(t.outcome, 'blocked')
+  assert.match(t.reason, /the harness command afox-no-such-tester-cli for TESTER is not installed/)
+  assert.equal(load(ctx(p)).records.filter((x) => x.kind === 'event' && x.event.type === 'assign' && x.event.role === 'TESTER').length, 0, 'no assignment')
+  assert.deepEqual(logged(p, 'guard').map((g) => [g.ok, g.at, g.role]), [[true, 'session', 'DEVELOPER'], [false, 'preflight', 'TESTER']])
+})
+
+test('guard: a worker file outside the allowed set blocks the handoff, and the next dispatch until it is removed', { skip }, async () => {
+  const p = project('guard-writes')
+  begin(p)
+  const r1 = p.commit()
+  const profile = guardProfile('', [['DEVELOPER', 'open', '    writes: [notes/]\n']])
+  const r = await dispatch({ ...ctx(p), agent: worker(handoff(r1), '--write-file', 'stray.txt'), timeoutMs: 10_000, profile })
+  assert.equal(r.outcome, 'blocked', JSON.stringify(r))
+  assert.deepEqual(r.files, ['stray.txt'])
+  assert.equal(stateOf(load(ctx(p)).records).phase, 'develop', 'the handoff is not applied')
+  assert.deepEqual(deliveries(p).map((x) => x.state), ['refused'])
+  const again = await dispatch({ ...ctx(p), agent: worker(handoff(r1)), timeoutMs: 10_000, profile })
+  assert.equal(again.outcome, 'blocked')
+  assert.match(again.reason, /already has changes outside DEVELOPER's write boundary \(stray\.txt\)/)
+  rmSync(join(p.repo, 'stray.txt'))
+  const ok = await dispatch({ ...ctx(p), agent: worker(handoff(r1), '--write-file', 'notes'), timeoutMs: 10_000, profile })
+  assert.equal(ok.outcome, 'applied', ok.reason)
+})
+
+test('guard: a local model load is refused below the memory limit, and a loaded model whose context is too small is refused with the real numbers', { skip }, async () => {
+  const p = project('guard-memory')
+  begin(p)
+  const r1 = p.commit()
+  const profile = guardProfile('local_only: true\n', [['DEVELOPER', 'local']])
+  const dev = harness('guard-memory-dev')
+  const low = await dispatch({ ...ctx(p), agent: dev.next(handoff(r1), '--model', 'qwen3:8b'), timeoutMs: 10_000, profile, facts: { ollama: async () => ({ loaded: [] }), memory: () => ({ platform: 'darwin', freePercent: 30, vmGb: 0 }) } })
+  assert.equal(low.outcome, 'blocked')
+  assert.match(low.reason, /free memory is 30%, below 40%: qwen3:8b is not loaded/)
+  const small = await dispatch({ ...ctx(p), agent: dev.next(handoff(r1), '--model', 'qwen3:8b'), timeoutMs: 10_000, profile, facts: LOADED(4096) })
+  assert.equal(small.outcome, 'blocked')
+  assert.match(small.reason, /Ollama runs qwen3:8b with a context of 4096 tokens, and the prompt is about \d+ tokens \(estimate\)/)
+  noPrompt(dev)
+  assert.equal(load(ctx(p)).records.filter((x) => x.kind === 'event' && x.event.type === 'assign').length, 0, 'no assignment, no worker')
 })

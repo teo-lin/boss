@@ -19,6 +19,10 @@ config_dir: ${CLAUDE_CONFIG_DIR:-~/.claude}
 
 provider: goose.qwen3:8b
 
+# Zero spend is a rule here, not a habit: a role on a hosted provider is refused at
+# load, and the gate's dispatch guard blocks a session that reports a hosted model.
+local_only: true
+
 # No ListAgents here: peer messaging is a Claude Code feature, so these panes can
 # only be reached with tmux send-keys. Saying otherwise invites a hallucinated call.
 peer: |

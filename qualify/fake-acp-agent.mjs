@@ -46,6 +46,9 @@
 //     --reply-extra <file>  JSON object { "<regex>": "<text>" }: the first regex that matches
 //                           the prompt appends its text after the nonce line
 //     --ticket <id>         the ticket ID to echo in the nonce line (default: any T-n)
+//     --model <id>          report this current model in session/new, session/load and session/resume
+//     --mode <id>           report this current session mode (an approval mode) in the same answers
+//     --write-file <path>   per prompt, write this file (relative to the session's cwd), as a harness without a sandbox may
 //     --flags-file <file>   JSON array of more options, read at start: a test changes them between
 //                           processes while the command line, and so the harness's identity, stays the same
 //
@@ -55,6 +58,7 @@
 import { spawn } from 'node:child_process'
 import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
+import { join } from 'node:path'
 
 const given = process.argv.slice(2)
 const flagsFile = given.includes('--flags-file') ? given[given.indexOf('--flags-file') + 1] : null
@@ -91,7 +95,15 @@ const cfg = {
   log: opt('log', null),
   replyExtra: opt('reply-extra', null) ? Object.entries(JSON.parse(readFileSync(opt('reply-extra'), 'utf8'))) : [],
   ticket: opt('ticket', null),
+  model: opt('model', null),
+  mode: opt('mode', null),
+  writeFile: opt('write-file', null),
 }
+// What the session says it runs: ACP's models and modes fields, only when a flag sets them.
+const reported = () => ({
+  ...(cfg.model ? { models: { currentModelId: cfg.model, availableModels: [{ modelId: cfg.model, name: cfg.model }] } } : {}),
+  ...(cfg.mode ? { modes: { currentModeId: cfg.mode, availableModes: [{ id: cfg.mode, name: cfg.mode }] } } : {}),
+})
 const TAILS = ['none', 'before-cancel-response', 'after-cancel-response', 'next-prompt']
 if (!TAILS.includes(cfg.tail) || !['message', 'tool'].includes(cfg.tailKind)) {
   console.error(`fake-acp-agent: --tail must be one of ${TAILS.join(', ')}; --tail-kind message or tool`)
@@ -206,6 +218,7 @@ async function handlePrompt(id, { sessionId, prompt }) {
   if (!s) return fail(id, -32602, `unknown session ${sessionId}`)
   if (active.has(sessionId)) return fail(id, -32600, 'a prompt is already running in this session')
   if (cfg.exitAfterAccept) { log('note', 'exiting after accepting a prompt'); process.exit(0) }
+  if (cfg.writeFile) writeFileSync(join(s.cwd ?? process.cwd(), cfg.writeFile), 'written by the fake agent\n')
 
   const text = promptText(prompt)
   const turn = { seq: nextSeq(), text, cancelled: false }
@@ -316,7 +329,7 @@ async function handle(msg) {
       sessions[sessionId] = { cwd: params.cwd, history: [], cancelled: null }
       if (cfg.helperAtSession) notePid('helper', startHelper())
       save()
-      return respond(id, { sessionId })
+      return respond(id, { sessionId, ...reported() })
     }
     case 'session/load': {
       const s = (sessions[params.sessionId] ??= readStore().sessions[params.sessionId])
@@ -327,13 +340,13 @@ async function handle(msg) {
           content: { type: 'text', text: h.text },
         })
       }
-      return respond(id, {})
+      return respond(id, reported())
     }
     case 'session/resume': {
       if (!cfg.resume) return fail(id, -32601, 'method not found: session/resume')
       const s = (sessions[params.sessionId] ??= readStore().sessions[params.sessionId])
       if (!s) return fail(id, -32602, `unknown session ${params.sessionId}`)
-      return respond(id, {})
+      return respond(id, reported())
     }
     case 'session/prompt':
       return handlePrompt(id, params)

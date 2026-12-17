@@ -395,7 +395,7 @@ test('a malformed roles file prints only its named error and builds nothing', { 
   writeFileSync(join(bad, 'roles.yml'), readFileSync(join(dir, 'roles.yml'), 'utf8').replace('prompt:', 'promt:'))
   const r = spawnSync(FLEET, [sessionId(), dir], { env: { ...env, FLEET_ROLES: join(bad, 'roles.yml') }, encoding: 'utf8', cwd: dir })
   assert.equal(r.status, 2, r.stdout + r.stderr)
-  assert.equal(r.stderr, 'roles.yml: role ONE: unknown field "promt"; allowed: name, provider, tools, prompt\n')
+  assert.equal(r.stderr, 'roles.yml: role ONE: unknown field "promt"; allowed: name, provider, tools, prompt, writes\n')
   assert.equal(owned().length, 0)
 })
 

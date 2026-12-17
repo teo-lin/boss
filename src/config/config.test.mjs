@@ -88,7 +88,7 @@ test('a role without a name is named by its position', () => {
 
 test('a misspelt role field is an error, not silently ignored', () => {
   fails({ roles: ROLES.replace('prompt:', 'promt:') },
-    /^roles\.yml: role DEV: unknown field "promt"; allowed: name, provider, tools, prompt$/m)
+    /^roles\.yml: role DEV: unknown field "promt"; allowed: name, provider, tools, prompt, writes$/m)
 })
 
 test('tools given as a list says text was expected', () => {
@@ -178,4 +178,34 @@ test('roles.mjs gives every record its ten fields when a provider has no tools_f
   assert.equal(r.status, 0, r.stderr)
   const role = r.stdout.split('\n').find((l) => l.startsWith('ROLE')).split('\x1f')
   assert.deepEqual(role, ['ROLE', 'DEV', 'ROLE: DEV. dev', 'a,b', 'bot --model m {prompt}', '', 'bot', 'bot.m', 'system', ''])
+})
+
+test('guard fields: defaults keep a profile without them working, and the shipped files set them', () => {
+  const f = loadFleet(files(), undefined, {})
+  assert.equal(f.localOnly, false)
+  assert.deepEqual([f.roles[0].provider.backend, f.roles[0].provider.sandbox, f.roles[0].provider.prompt_tokens, f.roles[0].writes], ['hosted', false, 0, undefined])
+  const local = loadFleet(join(SHIPPED, 'roles.local.yml'), undefined, {})
+  assert.equal(local.localOnly, true)
+  assert.equal(local.roles[0].provider.backend, 'ollama')
+  const shipped = loadFleet(join(SHIPPED, 'roles.yml'), undefined, { CLAUDE_CONFIG_DIR: '/c' })
+  assert.deepEqual(shipped.roles.find((r) => r.name === 'REVIEWER').provider.modes, ['read-only', 'auto'])
+})
+
+test('a local-only profile refuses a role on a hosted provider, naming each one', () => {
+  const providers = `${PROVIDERS}local:
+  bin: local
+  models: [l]
+  cmd: local {prompt}
+  backend: ollama
+`
+  const roles = ROLES.replace('provider: bot', 'provider: local\nlocal_only: true') + '  - name: REV\n    provider: bot\n'
+  fails({ roles, providers }, /^roles\.yml: role REV is on hosted provider bot, but the profile is local_only$/m)
+  const f = loadFleet(files({ roles: roles.replace(/ {2}- name: REV\n {4}provider: bot\n/, ''), providers }), undefined, {})
+  assert.equal(f.localOnly, true)
+})
+
+test('writes and a bad backend are read and named', () => {
+  const f = loadFleet(files({ roles: ROLES.replace('    prompt: |', '    writes: [src/, notes.md]\n    prompt: |') }), undefined, {})
+  assert.deepEqual(f.roles[0].writes, ['src/', 'notes.md'])
+  fails({ providers: `${PROVIDERS}  backend: cloud\n` }, /^providers\.yml: provider "bot": field "backend": expected one of hosted, ollama, got "cloud"$/m)
 })

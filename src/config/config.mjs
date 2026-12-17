@@ -17,6 +17,8 @@ const Role = z.strictObject({
   // Verbatim, comma-separated: these are real permission names, not an alias scheme.
   tools: z.string().refine((s) => !/[\r\n]/.test(s), { message: 'text on one line' }).optional(),
   prompt: z.string().optional(),
+  // Paths the role may change in its worker's checkout (a prefix, or "." for all); absent means unchecked.
+  writes: z.array(line).optional(),
 })
 
 const RolesFile = z.strictObject({
@@ -24,6 +26,7 @@ const RolesFile = z.strictObject({
   config_dir: line,
   provider: line.optional(),
   peer: z.string().optional(),
+  local_only: z.boolean().default(false),
   roles: z.array(Role).min(1),
 })
 
@@ -35,6 +38,10 @@ const Provider = z.strictObject({
   cmd: line.refine((s) => s.includes('{prompt}'), { message: 'a command that contains {prompt}' }),
   tools_flag: line.refine((s) => s.includes('{tools}'), { message: 'a flag that contains {tools}' }).optional(),
   peer: z.string().optional(),
+  backend: z.enum(['hosted', 'ollama']).default('hosted'),
+  sandbox: z.boolean().default(false),
+  modes: z.array(line).min(1).optional(),
+  prompt_tokens: z.number().int().nonnegative().default(0),
 })
 
 const ProvidersFile = z.record(z.string(), Provider)
@@ -185,7 +192,10 @@ export function loadFleet(rolesPath, providersPath = join(dirname(rolesPath), 'p
     name: r.name,
     prompt: r.prompt ?? '',
     tools: (r.tools ?? '').split(',').map((s) => s.trim()).filter(Boolean).join(','),
+    ...(r.writes ? { writes: r.writes } : {}),
     ...resolveProvider(r.provider || cfg.provider || 'claude', r.name, providers, file),
   }))
-  return { repo, config_dir, peer: cfg.peer ?? '', roles }
+  const hosted = cfg.local_only ? roles.filter((r) => r.provider.backend === 'hosted') : []
+  if (hosted.length) fail(hosted.map((r) => `${file}: role ${r.name} is on hosted provider ${r.provider.name}, but the profile is local_only`))
+  return { repo, config_dir, peer: cfg.peer ?? '', localOnly: cfg.local_only, roles }
 }

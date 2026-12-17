@@ -9,6 +9,8 @@ import { createInterface } from 'node:readline/promises'
 import { fileURLToPath } from 'node:url'
 import { descendants, openWorker, orphans, startedAt, startTimes, stopProblems, stopProcess, stopTree } from './acp.mjs'
 import { POLICY, apply, canClose, createTicket, mergeCheck, needs, replay } from './gate.mjs'
+import { loadFleet } from '../config/config.mjs'
+import { HOST_FACTS, gather, outsideWrites, preflight, rolePolicy, sessionCheck } from './guard.mjs'
 
 // --- processes ------------------------------------------------------------------
 function run(cmd, args, cwd) {
@@ -573,7 +575,7 @@ export function ledger(records) {
       : resolved ? (end.ok ? 'resolved' : 'resolved, rejected')
       : end.kind === 'event' && end.event.type === 'report' ? (end.ok ? 'answered' : 'rejected')
       : end.kind === 'event' ? 'superseded'
-      : end.action === 'dispatch' ? (end.cancelled ? 'cancelled' : 'lost')
+      : end.action === 'dispatch' ? (end.cancelled ? 'cancelled' : end.refused ? 'refused' : 'lost')
       : end.state
     const { at, ticket, attempt, role, assignment, nonce, revision, sessionId } = d
     return [{ at, ticket, attempt, role, assignment, nonce, revision, sessionId, state, ...(end?.reason ? { reason: end.reason } : {}) }]
@@ -656,7 +658,7 @@ async function abortedBeforeTurn(ctx, signal, until) {
 }
 
 // Only a lost worker, or one whose replies were rejected rejectLimit times or whose turns were cancelled cancelLimit times, gets a successor (and counts toward the retry limit).
-export async function dispatch({ repo, ticket, bdArgs = [], agent, timeoutMs, killGraceMs, cancelGraceMs, signal, retry = false }) {
+export async function dispatch({ repo, ticket, bdArgs = [], agent, timeoutMs, killGraceMs, cancelGraceMs, signal, retry = false, profile = null, facts = {}, onWarn }) {
   const ctx = { repo, ticket, bdArgs }
   const { stopped: leftovers, refused, notStopped } = reap(ctx)
   const reaped = { leftovers, ...(refused.length ? { refusedWorkerFiles: refused } : {}) }
@@ -685,6 +687,15 @@ export async function dispatch({ repo, ticket, bdArgs = [], agent, timeoutMs, ki
     return { ...shown, ...reaped, ...notStoppedOut() }
   }
   if (open?.state === 'unknown' && !retry) return { outcome: 'unknown', assignment: waiting, nonce: open.nonce, reason: open.reason, retry: 'dispatch --retry delivers it again under a new nonce', ...reaped, ...notStoppedOut() }
+  // Before any assignment or worker: a brief of the same length stands in for the real one in the size estimate.
+  const host = { ...HOST_FACTS, ...facts }
+  const draft = brief(state, { id: 'ASG-00000000', nonce: 'NONCE-00000000', role: need.role, stage: need.stage, revision: need.revision })
+  const before = preflight({ profile, role: need.role, command: agent, brief: draft, facts: await gather({ profile, role: need.role, command: agent, cwd: repo }, host) })
+  if (!before.ok) {
+    withLog(ctx, ({ append }) => append({ kind: 'action', action: 'guard', ok: false, at: 'preflight', role: need.role, stage: need.stage, blocked: before.block, warnings: before.warn }))
+    return { outcome: 'blocked', reason: before.block.join('; '), guard: { blocked: before.block, warnings: before.warn }, ...reaped, ...notStoppedOut() }
+  }
+  for (const w of before.warn) onWarn?.(w)
   const spent = waiting && (lostBefore(records, waiting) || rejections(records, waiting) >= (state.policy.rejectLimit ?? Infinity) || cancels(records, waiting) >= (state.policy.cancelLimit ?? POLICY.cancelLimit))
   let s = state
   let a
@@ -721,8 +732,12 @@ export async function dispatch({ repo, ticket, bdArgs = [], agent, timeoutMs, ki
   let opened = null
   let over = false
   let busy = null
+  let guardStop = null
+  let checked = null
   const onSession = (info) => {
     if (over) return // a session/new answer after the dispatch gave up: the prompt is never sent
+    checked = sessionCheck({ profile, role: a.role, reported: info.reported })
+    const warnings = [...before.warn, ...checked.warn]
     // Under the lock, before session/prompt: another dispatch may have sent this assignment, or given it a new nonce, since our load.
     withLog(ctx, ({ records, append }) => {
       const other = openDelivery(records, a.id)
@@ -731,11 +746,17 @@ export async function dispatch({ repo, ticket, bdArgs = [], agent, timeoutMs, ki
         busy = { outcome: 'in-flight', assignment: a.id, nonce: other?.nonce ?? now?.nonce ?? a.nonce, reason: other ? 'another dispatch is delivering this assignment' : 'another dispatch gave this assignment a new nonce or owner' }
         throw new Error(busy.reason)
       }
+      if (profile) append({ kind: 'action', action: 'guard', ok: checked.ok, at: 'session', role: a.role, assignment: a.id, sessionId: info.sessionId, reported: checked.reported, ...(checked.ok ? {} : { blocked: checked.block }), warnings })
+      if (!checked.ok) {
+        guardStop = { outcome: 'blocked', assignment: a.id, reason: checked.block.join('; '), guard: { blocked: checked.block, warnings, reported: checked.reported } }
+        throw new Error(guardStop.reason)
+      }
       append(sessionLine(a.role, named, info, { assignment: a.id, pid: worker.pid }))
       append({ kind: 'action', action: 'delivery', state: 'sending', ticket: s.ticket, attempt: s.attempt, role: a.role, assignment: a.id, nonce: a.nonce, revision: a.revision ?? null, sessionId: info.sessionId, owner: self() })
     })
     opened = info
     inFlightHere.add(a.nonce)
+    for (const w of checked.warn) onWarn?.(w)
   }
   // One process per assignment; the next one resumes the role's session in a new process, so a cancelled or retired process is never reused.
   const worker = startWorker(ctx, { agent, assignment: a.id, killGraceMs, cancelGraceMs, resume: named.resume, onSession })
@@ -744,7 +765,7 @@ export async function dispatch({ repo, ticket, bdArgs = [], agent, timeoutMs, ki
   try {
     reply = await worker.prompt(brief(s, a), { timeoutMs, signal })
   } catch (e) {
-    if (!busy) throw e
+    if (!busy && !guardStop) throw e
   } finally {
     over = true
     ended = await worker.stop()
@@ -753,6 +774,8 @@ export async function dispatch({ repo, ticket, bdArgs = [], agent, timeoutMs, ki
   const session = opened ? { session: { id: opened.sessionId, method: opened.method, ...(opened.resumeFailed ? { resumeFailed: opened.resumeFailed } : {}), ...(worker.dropped() ? { droppedChunks: worker.dropped() } : {}) } } : {}
   notStopped.push(...ended.notStopped)
   if (busy) return { ...busy, ...reaped, ...notStoppedOut() }
+  if (guardStop) return { ...guardStop, ...reaped, ...notStoppedOut() }
+  const guard = before.warn.length || checked?.warn.length || profile ? { guard: { warnings: [...before.warn, ...(checked?.warn ?? [])], ...(checked ? { reported: checked.reported } : {}) } } : {}
   const escaped = ended.maybeEscaped ? { maybeEscaped: ended.maybeEscaped } : {}
   const { notStopped: cancelLeft = [], ...cancelled } = reply.cancel ?? {}
   notStopped.push(...cancelLeft)
@@ -769,10 +792,19 @@ export async function dispatch({ repo, ticket, bdArgs = [], agent, timeoutMs, ki
     withLog(ctx, ({ append }) => append({ kind: 'action', action: 'dispatch', ok: false, lost: true, assignment: a.id, reason: reply.lost }))
     return { outcome: 'lost', assignment: a.id, nonce: a.nonce, reason: reply.lost, ...session, ...cancel, ...escaped, ...reaped, ...notStoppedOut() }
   }
+  // A harness without a sandbox may write where its prompt said not to: such a reply is not applied.
+  const writes = profile && rolePolicy(profile, a.role)?.writes
+  const changed = writes ? host.changedFiles(repo) : null
+  const outside = changed ? outsideWrites(changed, writes) : []
+  if (outside.length) {
+    const reason = `the worker left changes outside ${a.role}'s write boundary (${writes.join(', ')}): ${outside.join(', ')}; its reply is not applied, and the next dispatch is blocked until they are committed or removed`
+    withLog(ctx, ({ append }) => append({ kind: 'action', action: 'dispatch', ok: false, refused: 'write boundary', assignment: a.id, files: outside, reason }))
+    return { outcome: 'blocked', assignment: a.id, nonce: a.nonce, reason, files: outside, ...session, ...guard, ...escaped, ...reaped, ...notStoppedOut() }
+  }
   let report = { ...parseReply(reply.text, s), delivery: a.id }
   if (['develop', 'dispose'].includes(a.stage)) report = normalise(repo, report)
   const res = record(ctx, report)
-  return { outcome: res.ok ? 'applied' : 'rejected', assignment: a.id, nonce: a.nonce, reason: res.reason, phase: res.state.phase, ...session, ...escaped, ...reaped, ...notStoppedOut() }
+  return { outcome: res.ok ? 'applied' : 'rejected', assignment: a.id, nonce: a.nonce, reason: res.reason, phase: res.state.phase, ...session, ...guard, ...escaped, ...reaped, ...notStoppedOut() }
 }
 
 function closeReason(s) {
@@ -910,8 +942,10 @@ async function askTty(question) {
 const USAGE = `usage: node src/gate/service.mjs <command> --repo <dir> --ticket <id> [options]
   start    --branch <ticket branch> --criterion <text> (repeat)
                                                 create the Beads gate and the log
-  dispatch --agent '<JSON array: command, args>' [--timeout-ms <n>] [--retry]
+  dispatch --agent '<JSON array: command, args>' [--timeout-ms <n>] [--retry] [--profile <roles.yml>]
                                                 assign the next stage to one ACP worker; SIGINT or SIGTERM cancels the turn;
+                                                --profile turns on the dispatch guard's policy checks (model, backend, mode,
+                                                write boundary, Ollama context, free memory); its warnings go to stderr;
                                                 --retry delivers an assignment whose last delivery is unknown again;
                                                 a <ticket>.worker-*.refused file next to the log blocks recovery and --retry:
                                                 check that its worker no longer runs, then remove the file
@@ -926,7 +960,7 @@ const USAGE = `usage: node src/gate/service.mjs <command> --repo <dir> --ticket 
                                                 confirms it on the terminal; --yes confirms without one
   Every command takes --bd-arg <arg> (repeat), passed to every bd call.`
 
-const OPTIONS = { start: ['branch', 'criterion'], dispatch: ['agent', 'timeout-ms'], edit: ['revision'], unblock: [], reopen: [], close: [], merge: ['into'], status: [], ledger: [], anchor: [] }
+const OPTIONS = { start: ['branch', 'criterion'], dispatch: ['agent', 'timeout-ms', 'profile'], edit: ['revision'], unblock: [], reopen: [], close: [], merge: ['into'], status: [], ledger: [], anchor: [] }
 const FLAGS = { anchor: ['yes'], dispatch: ['retry'] }
 
 function parseArgs(argv) {
@@ -955,7 +989,9 @@ async function main(argv) {
       // SIGINT or SIGTERM cancels the turn; a repeat is ignored, so a second Ctrl-C cannot cut the cancel and stop short.
       const cancel = new AbortController()
       for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => cancel.abort())
-      return dispatch({ ...ctx, agent: JSON.parse(o.agent), timeoutMs: o['timeout-ms'] ? Number(o['timeout-ms']) : undefined, signal: cancel.signal, retry: o.retry === true })
+      const profile = o.profile ? loadFleet(resolve(o.profile)) : null
+      const onWarn = (w) => console.error(`afox guard: ${w}`)
+      return dispatch({ ...ctx, agent: JSON.parse(o.agent), timeoutMs: o['timeout-ms'] ? Number(o['timeout-ms']) : undefined, signal: cancel.signal, retry: o.retry === true, profile, onWarn })
     }
     case 'edit': return record(ctx, { type: 'edit', revision: revisionOf(ctx.repo, o.revision) })
     case 'unblock': return record(ctx, { type: 'unblock' })

@@ -26,6 +26,17 @@
 # peer: appended after roles.yml `peer:`. Peer messaging is a Claude Code
 # feature, so naming ListAgents to any other provider just invites a
 # hallucinated tool call.
+#
+# Dispatch guard fields (src/gate/guard.mjs; all optional):
+#   backend       hosted (default) | ollama. A roles file with `local_only: true`
+#                 refuses any role on a hosted provider.
+#   sandbox       true when the harness enforces its own write limits. false
+#                 (default) means writes are limited by prompt only: the guard
+#                 shows that gap, and checks the role's `writes:` after the turn.
+#   modes         the session modes the live ACP session may report (Codex's
+#                 approval mode); another mode blocks dispatch.
+#   prompt_tokens tokens the harness adds to each request (its own prompt and
+#                 tools), for the Ollama context check.
 
 # VERIFIED. CLAUDE_CONFIG_DIR must be inline — panes run via `sh -c`, no .zshrc.
 claude:
@@ -55,6 +66,9 @@ codex:
   models: [gpt-5.6-sol, gpt-5.6-terra, gpt-5.6-luna, gpt-5.5, gpt-5.4, gpt-5.4-mini]
   prompt_style: user
   cmd: codex --model {model} {prompt}
+  sandbox: true
+  # ASSUMPTION: the mode IDs codex-acp reports; not read from a live session yet.
+  modes: [read-only, auto]
 
 # Flags and models VERIFIED 2026-08-10. -p/--prompt would exit; -i stays
 # interactive. `--allowed-tools` exists but is a yargs array and a template
@@ -83,4 +97,8 @@ goose:
   models: [qwen, qwen3:8b]
   prompt_style: system
   cmd: GOOSE_PROVIDER=ollama GOOSE_MODEL=$(if [ {model} = qwen ]; then echo qwen3:8b; else echo {model}; fi) goose session --system {prompt}
+  backend: ollama
+  # 5000* tokens: a gate run's first request was 5,066 to 5,121 with a short brief
+  # (PLAN.md, row 3 through the gate service). * estimated or assumed, not measured.
+  prompt_tokens: 5000
 
