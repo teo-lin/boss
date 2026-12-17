@@ -194,6 +194,16 @@ export function orphans(since, skip = new Set(), windows = WINDOWS) {
   return orphansIn(r.stdout, { since, uid: process.getuid(), skip: new Set([process.pid, ...skip]) })
 }
 
+// One replayed chunk: a new message at a role change, a new messageId, or a user chunk without one (a prompt is not streamed).
+export function addReplayed(messages, role, update) {
+  const last = messages.at(-1)
+  const id = update?.messageId ?? null
+  const text = update?.content?.text ?? ''
+  if (last?.role === role && (id ? last.id === id : role === 'agent' && !last.id)) last.text += text
+  else messages.push({ role, text, ...(id ? { id } : {}) })
+  return messages
+}
+
 // session/resume does not replay the history; session/load does, and the replay is dropped as text outside a turn.
 export function resumeMethod(init) {
   const caps = init?.result?.agentCapabilities ?? {}
@@ -258,11 +268,11 @@ export function openWorker({ command, cwd, killGraceMs = 2_000, onSpawn, beforeS
       }
       else if (m.method === 'session/update' && m.params?.update?.sessionUpdate === 'agent_message_chunk') {
         if (collecting && m.params.sessionId === collecting) text += m.params.update.content?.text ?? ''
-        else if (replay && m.params.sessionId === replay.id) replay.add('agent', m.params.update.content?.text ?? '')
+        else if (replay && m.params.sessionId === replay.id) replay.add('agent', m.params.update)
         else dropped++
       }
       else if (m.method === 'session/update' && m.params?.update?.sessionUpdate === 'user_message_chunk' && replay && m.params.sessionId === replay.id) {
-        replay.add('user', m.params.update.content?.text ?? '')
+        replay.add('user', m.params.update)
       }
     }
   })
@@ -345,7 +355,7 @@ export function openWorker({ command, cwd, killGraceMs = 2_000, onSpawn, beforeS
     if (init.error) return { unavailable: gone ?? `initialize failed: ${init.error.message}` }
     if (!init.result?.agentCapabilities?.loadSession) return { unavailable: 'the agent does not offer session/load, so its history cannot be read' }
     const messages = []
-    replay = { id: sessionId, add: (role, t) => { if (messages.at(-1)?.role === role) messages.at(-1).text += t; else messages.push({ role, text: t }) } }
+    replay = { id: sessionId, add: (role, update) => addReplayed(messages, role, update) }
     let timer
     const late = new Promise((res) => { timer = setTimeout(() => res({ error: { message: `no answer within ${timeoutMs} ms` } }), timeoutMs) })
     const r = await Promise.race([request('session/load', { sessionId, cwd, mcpServers: [] }), late])

@@ -9,9 +9,9 @@ import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirS
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { openWorker, startedAt } from './acp.mjs'
+import { addReplayed, openWorker, startedAt } from './acp.mjs'
 import { POLICY } from './gate.mjs'
-import { anchor, brief, close, confirmAnchor, dispatch, ledger, load, logPath, logSession, merge, namedSession, parseReply, reap, record, reopen, replyIn, start, startWorker, status } from './service.mjs'
+import { anchor, brief, close, confirmAnchor, dispatch, ledger, load, logPath, logSession, merge, namedSession, ownerLive, parseReply, reap, record, reopen, replyIn, start, startWorker, status } from './service.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const FAKE = join(HERE, '..', '..', 'qualify', 'fake-acp-agent.mjs')
@@ -1322,6 +1322,14 @@ test('afox killed between delivery and answer, the reply not saved: the next dis
   assert.equal(asked(dev).length, 1, 'nothing was resent')
   assert.deepEqual(deliveries(p).map((x) => x.state), ['unknown'])
 
+  const refusedFile = `${logPath(p.repo, p.ticket).slice(0, -'.jsonl'.length)}.worker-1.json.refused` // a worker afox could not check
+  writeFileSync(refusedFile, '{}')
+  const held = await dispatch({ ...ctx(p), agent: dev.next(handoff(r1)), timeoutMs: 10_000, retry: true })
+  assert.equal(held.outcome, 'in-flight')
+  assert.match(held.reason, /could not be stopped or checked/)
+  assert.equal(asked(dev).length, 1, 'no retry while a worker may still run')
+  rmSync(refusedFile)
+
   const proc = cliDispatch(p, dev.next(handoff(r1)), '--retry')
   let out = ''
   proc.stdout.on('data', (x) => { out += x })
@@ -1355,4 +1363,70 @@ test('afox killed between delivery and answer, the reply saved by the agent: the
   assert.equal(t.outcome, 'applied', t.reason)
   assert.equal(asked(dev).length, 1, 'resolved once: the next dispatch went to the next stage')
   assert.deepEqual(deliveries(p).map((x) => x.state), ['resolved', 'answered'])
+})
+
+test('a replayed history keeps message boundaries: two prompts in a row stay two; a reply after a later prompt is not the delivery\'s', () => {
+  const chunk = (text, messageId) => ({ content: { type: 'text', text }, ...(messageId ? { messageId } : {}) })
+  const m = []
+  addReplayed(m, 'user', chunk('NONCE-B ASG-1 first'))
+  addReplayed(m, 'user', chunk('NONCE-B ASG-1 again'))
+  addReplayed(m, 'agent', chunk('NONCE-B '))
+  addReplayed(m, 'agent', chunk('ASG-1'))
+  addReplayed(m, 'agent', chunk('one', 'm1'))
+  addReplayed(m, 'agent', chunk(' more', 'm1'))
+  addReplayed(m, 'agent', chunk('two', 'm2'))
+  assert.deepEqual(m.map((x) => [x.role, x.text]), [['user', 'NONCE-B ASG-1 first'], ['user', 'NONCE-B ASG-1 again'], ['agent', 'NONCE-B ASG-1'], ['agent', 'one more'], ['agent', 'two']])
+  assert.deepEqual(replyIn(m, 'NONCE-B'), { prompts: 2, reply: null })
+  const user = (text) => ({ role: 'user', text })
+  const agent = (text) => ({ role: 'agent', text })
+  assert.deepEqual(replyIn([user('NONCE-B ASG-1'), user('later prompt'), agent('NONCE-B ASG-1\n{}')], 'NONCE-B'), { prompts: 1, reply: null })
+})
+
+test('a sending line\'s owner: a PID without its start value never counts as alive; a dead one is gone', () => {
+  assert.equal(ownerLive({ pid: process.ppid, started: null }, 'NONCE-X'), false)
+  assert.equal(ownerLive({ pid: process.ppid, started: startedAt(process.ppid) }, 'NONCE-X'), true)
+  assert.equal(ownerLive({ pid: spawnSync(process.execPath, ['-e', '']).pid, started: 1 }, 'NONCE-X'), false)
+  assert.equal(ownerLive({ pid: process.pid, started: startedAt(process.pid) }, 'NONCE-X'), false) // this process sends no such nonce now
+})
+
+test('two dispatches started together, in two processes and in one: exactly one prompt reaches the agent, the other returns in-flight', posixOnly, async () => {
+  const p = project('ledger-race')
+  begin(p)
+  const r1 = p.commit()
+  const dev = harness('ledger-race-dev')
+  const agent = dev.next(handoff(r1), '--slow-ms', '3000')
+  const outs = ['', '']
+  const procs = [cliDispatch(p, agent)]
+  await pause(100)
+  procs.push(cliDispatch(p, agent))
+  procs.forEach((proc, i) => proc.stdout.on('data', (d) => { outs[i] += d }))
+  await Promise.all(procs.map(exited))
+  assert.deepEqual(outs.map((o) => JSON.parse(o).outcome).sort(), ['applied', 'in-flight'], outs.join('\n'))
+  assert.equal(asked(dev).length, 1, 'one prompt on the wire')
+  assert.deepEqual(deliveries(p).map((x) => x.state), ['answered'])
+
+  const q = project('ledger-race-here')
+  begin(q)
+  const q1 = q.commit()
+  const dev2 = harness('ledger-race-here-dev')
+  const both = await Promise.all([0, 1].map(() => dispatch({ ...ctx(q), agent: dev2.next(handoff(q1), '--slow-ms', '1000'), timeoutMs: 20_000 })))
+  assert.deepEqual(both.map((r) => r.outcome).sort(), ['applied', 'in-flight'], JSON.stringify(both))
+  assert.equal(both[0].assignment, both[1].assignment)
+  assert.equal(asked(dev2).length, 1, 'one prompt on the wire')
+  assert.deepEqual(deliveries(q).map((x) => x.state), ['answered'])
+})
+
+test('two dispatches that recover the same delivery at once: one records the reply, the other records nothing', posixOnly, async () => {
+  const p = project('ledger-two-recover')
+  begin(p)
+  const r1 = p.commit()
+  const dev = harness('ledger-two-recover-dev')
+  const d = await crashMidTurn(p, dev.next(handoff(r1), '--slow-ms', '2000', '--finish-on-hangup'), dev)
+  await until(safely(() => history(dev).some((m) => m.role === 'assistant' && m.text.includes(d.nonce))), 10_000, 'the reply in the agent history')
+  const both = await Promise.all([0, 1].map(() => dispatch({ ...ctx(p), agent: dev.next(handoff(r1)), timeoutMs: 10_000 })))
+  assert.deepEqual(both.map((r) => r.outcome).sort(), ['applied', 'in-flight'], JSON.stringify(both))
+  const reports = load(ctx(p)).records.filter((r) => r.kind === 'event' && r.event.type === 'report' && r.event.delivery === d.assignment)
+  assert.equal(reports.length, 1)
+  assert.deepEqual(deliveries(p).map((x) => x.state), ['resolved'])
+  assert.equal(asked(dev).length, 1)
 })

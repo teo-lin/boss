@@ -53,7 +53,7 @@
 // one-line reply with those tokens, like a well-behaved worker. Anything else gets a long tagged reply.
 
 import { spawn } from 'node:child_process'
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 
 const given = process.argv.slice(2)
@@ -112,7 +112,9 @@ const nextSeq = () => (store.seq = Math.max(store.seq, readStore().seq) + 1)
 const save = () => {
   if (!cfg.state) return
   const disk = readStore()
-  writeFileSync(cfg.state, JSON.stringify({ seq: Math.max(disk.seq, store.seq), sessions: { ...disk.sessions, ...sessions } }, null, 1))
+  const tmp = `${cfg.state}.${process.pid}.tmp` // a rename, so a copy reading at the same time never sees half a file
+  writeFileSync(tmp, JSON.stringify({ seq: Math.max(disk.seq, store.seq), sessions: { ...disk.sessions, ...sessions } }, null, 1))
+  renameSync(tmp, cfg.state)
 }
 
 // --- JSON-RPC over stdio ----------------------------------------------------

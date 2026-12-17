@@ -352,6 +352,10 @@ function normalise(repo, report) {
 
 // --- workers left by a crashed afox ----------------------------------------------
 const workerFile = (ctx, pid) => join(dirname(logPath(ctx.repo, ctx.ticket)), `${ctx.ticket}.worker-${pid}.json`)
+const refusedFiles = (ctx) => {
+  const dir = dirname(logPath(ctx.repo, ctx.ticket))
+  return existsSync(dir) ? readdirSync(dir).filter((n) => n.startsWith(`${ctx.ticket}.worker-`) && n.endsWith('.refused')) : []
+}
 
 // command is the worker's argv, or a descendant's args as ps printed them.
 function runs(pid, command) {
@@ -532,8 +536,11 @@ const anchoredRecords = ({ records, unanchored }) => records.slice(0, records.le
 
 // In the ticket's hash-chained log, before the first prompt, so a restarted afox can resume the session.
 export function logSession(ctx, role, named, info, extra = {}) {
+  withLog(ctx, ({ append }) => append(sessionLine(role, named, info, extra)))
+}
+function sessionLine(role, named, info, extra) {
   const failed = info.resumeFailed ? { resumeFailed: info.resumeFailed, previous: info.previous } : {}
-  withLog(ctx, ({ append }) => append({ kind: 'action', action: 'session', ok: true, role, scope: named.scope, sessionId: info.sessionId, method: info.method, ...named.binding, ...extra, ...failed }))
+  return { kind: 'action', action: 'session', ok: true, role, scope: named.scope, sessionId: info.sessionId, method: info.method, ...named.binding, ...extra, ...failed }
 }
 
 // A cancelled, rejected or interrupted delivery: the next one gets a new nonce.
@@ -571,24 +578,38 @@ export function ledger(records) {
   })
 }
 
-// A delivery's turn in a replayed history: how often its prompt arrived, and the agent's text after the last one if it carries the nonce.
+// A delivery's turn in a replayed history: how often its prompt arrived, and the agent's text between that prompt and the next user message, if it carries the nonce.
 export function replyIn(messages, nonce) {
   const asked = (m) => m.role === 'user' && m.text.includes(nonce)
-  const at = messages.findLastIndex(asked)
-  if (at < 0) return { prompts: 0, reply: null }
+  const prompts = messages.filter(asked).length
+  if (prompts !== 1) return { prompts, reply: null } // twice would be a double delivery: never pick one of them
+  const at = messages.findIndex(asked)
   const next = messages.findIndex((m, i) => i > at && m.role === 'user')
   const text = messages.slice(at + 1, next < 0 ? undefined : next).filter((m) => m.role === 'agent').map((m) => m.text).join('')
-  return { prompts: messages.filter(asked).length, reply: text.includes(nonce) ? text : null }
+  return { prompts, reply: text.includes(nonce) ? text : null }
 }
 
 const inFlightHere = new Set() // nonces this process is delivering now
 
+// Whether the dispatch that wrote a sending line still runs. A PID without its start value proves nothing (it may be reused), so it counts as gone.
+export function ownerLive(owner, nonce) {
+  if (owner?.pid === process.pid) return inFlightHere.has(nonce)
+  return Boolean(owner?.pid) && owner.started != null && running(owner.pid, owner.started)
+}
+
 // The dispatch that sent d died before its outcome was logged: read the agent's saved history, never prompt again.
-async function recoverDelivery(ctx, d, s, a, anchored, { agent, killGraceMs, cancelGraceMs }) {
-  const unknown = (reason) => {
-    withLog(ctx, ({ append }) => append({ kind: 'action', action: 'delivery', state: 'unknown', assignment: a.id, nonce: d.nonce, reason }))
-    return { outcome: 'unknown', assignment: a.id, nonce: d.nonce, reason, retry: 'dispatch --retry delivers it again under a new nonce' }
-  }
+async function recoverDelivery(ctx, d, s, a, anchored, { agent, killGraceMs, cancelGraceMs, timeoutMs }) {
+  const elsewhere = { outcome: 'in-flight', assignment: a.id, nonce: d.nonce, reason: 'another dispatch settled this delivery first' }
+  // Under the lock, only while d is still the open delivery: a second recovery must not settle it again.
+  const settle = (lines) => withLog(ctx, ({ records, append }) => {
+    const still = openDelivery(records, a.id)
+    if (still?.state !== 'sending' || still.nonce !== d.nonce) return null
+    for (const line of lines(records)) append(line)
+    return true
+  })
+  const unknown = (reason) => (settle(() => [{ kind: 'action', action: 'delivery', state: 'unknown', assignment: a.id, nonce: d.nonce, reason }])
+    ? { outcome: 'unknown', assignment: a.id, nonce: d.nonce, reason, retry: 'dispatch --retry delivers it again under a new nonce' }
+    : elsewhere)
   const line = anchored.findLast((r) => r.kind === 'action' && r.action === 'session' && r.assignment === a.id && r.sessionId === d.sessionId)
   const { binding } = namedSession(ctx, a.role, { agent, cwd: ctx.repo }, anchored)
   if (!line || JSON.stringify([line.harness, line.cwd, line.home]) !== JSON.stringify([binding.harness, binding.cwd, binding.home])) {
@@ -597,16 +618,24 @@ async function recoverDelivery(ctx, d, s, a, anchored, { agent, killGraceMs, can
   const worker = startWorker(ctx, { agent, assignment: a.id, killGraceMs, cancelGraceMs })
   let h
   let ended
-  try { h = await worker.history(d.sessionId) } finally { ended = await worker.stop() }
+  try { h = await worker.history(d.sessionId, timeoutMs ? { timeoutMs } : {}) } finally { ended = await worker.stop() }
   const left = { notStopped: ended.notStopped }
   if (h.unavailable) return { ...unknown(h.unavailable), ...left }
   const found = replyIn(h.messages, d.nonce)
   if (!found.prompts) return { ...unknown(`the prompt with ${d.nonce} is not in the agent's history, so it may never have arrived`), ...left }
-  if (!found.reply) return { ...unknown(`the prompt reached the agent (${found.prompts} in its history); no reply with ${d.nonce} is there`), ...left }
+  if (found.prompts > 1) return { ...unknown(`the prompt with ${d.nonce} is in the agent's history ${found.prompts} times`), ...left }
+  if (!found.reply) return { ...unknown(`the prompt reached the agent; no reply with ${d.nonce} follows it before the next prompt`), ...left }
   let report = { ...parseReply(found.reply, s), delivery: a.id }
   if (['develop', 'dispose'].includes(a.stage)) report = normalise(ctx.repo, report)
-  const res = record(ctx, report)
-  withLog(ctx, ({ append }) => append({ kind: 'action', action: 'delivery', state: 'resolved', assignment: a.id, nonce: d.nonce, ok: res.ok, prompts: found.prompts }))
+  let res
+  const done = settle((records) => {
+    res = apply(stateOf(records), report)
+    return [
+      { kind: 'event', event: report, ok: res.ok, ...(res.reason ? { reason: res.reason } : {}) },
+      { kind: 'action', action: 'delivery', state: 'resolved', assignment: a.id, nonce: d.nonce, ok: res.ok, prompts: found.prompts },
+    ]
+  })
+  if (!done) return { ...elsewhere, ...left }
   return { outcome: res.ok ? 'applied' : 'rejected', recovered: true, prompts: found.prompts, assignment: a.id, nonce: d.nonce, reason: res.reason, phase: res.state.phase, ...left }
 }
 
@@ -641,11 +670,14 @@ export async function dispatch({ repo, ticket, bdArgs = [], agent, timeoutMs, ki
   if (need.blocked) return { outcome: 'blocked', reason: need.blocked, ...reaped, ...notStoppedOut() }
   const waiting = need.waitingOn[0]
   const open = waiting && openDelivery(anchored, waiting)
+  const stuck = open && (refusedFiles(ctx).length || notStopped.length) // a worker afox could not stop may still be in its turn
+  if (stuck && (open.state === 'sending' || retry)) {
+    return { outcome: 'in-flight', assignment: waiting, nonce: open.nonce, reason: 'a worker of an earlier dispatch could not be stopped or checked (notStopped, or a .refused worker file to review and remove)', ...reaped, ...notStoppedOut() }
+  }
   if (open?.state === 'sending') {
     const owner = open.owner ?? {}
-    const live = owner.pid === process.pid ? inFlightHere.has(open.nonce) : Boolean(owner.pid) && running(owner.pid, owner.started)
-    if (live) return { outcome: 'in-flight', assignment: waiting, nonce: open.nonce, owner, ...reaped, ...notStoppedOut() }
-    const { notStopped: more, ...shown } = await recoverDelivery(ctx, open, state, state.assignments[waiting], anchored, { agent, killGraceMs, cancelGraceMs })
+    if (ownerLive(owner, open.nonce)) return { outcome: 'in-flight', assignment: waiting, nonce: open.nonce, owner, ...reaped, ...notStoppedOut() }
+    const { notStopped: more, ...shown } = await recoverDelivery(ctx, open, state, state.assignments[waiting], anchored, { agent, killGraceMs, cancelGraceMs, timeoutMs })
     notStopped.push(...more)
     return { ...shown, ...reaped, ...notStoppedOut() }
   }
@@ -679,11 +711,22 @@ export async function dispatch({ repo, ticket, bdArgs = [], agent, timeoutMs, ki
   const notStarted = { outcome: 'cancelled', beforeTurn: true, assignment: a.id } // no prompt was sent, so no cancel to count
   if (signal?.aborted) return { ...notStarted, ...reaped, ...notStoppedOut() }
   let opened = null
+  let over = false
+  let busy = null
   const onSession = (info) => {
+    if (over) return // a session/new answer after the dispatch gave up: the prompt is never sent
+    // Under the lock, before session/prompt: another dispatch may have sent this assignment, or given it a new nonce, since our load.
+    withLog(ctx, ({ records, append }) => {
+      const other = openDelivery(records, a.id)
+      const now = stateOf(records).assignments[a.id]
+      if (other || now?.status !== 'open' || now.nonce !== a.nonce) {
+        busy = { outcome: 'in-flight', assignment: a.id, nonce: other?.nonce ?? now?.nonce ?? a.nonce, reason: other ? 'another dispatch is delivering this assignment' : 'another dispatch gave this assignment a new nonce or owner' }
+        throw new Error(busy.reason)
+      }
+      append(sessionLine(a.role, named, info, { assignment: a.id, pid: worker.pid }))
+      append({ kind: 'action', action: 'delivery', state: 'sending', ticket: s.ticket, attempt: s.attempt, role: a.role, assignment: a.id, nonce: a.nonce, revision: a.revision ?? null, sessionId: info.sessionId, owner: self() })
+    })
     opened = info
-    logSession(ctx, a.role, named, info, { assignment: a.id, pid: worker.pid })
-    // Logged before session/prompt is sent, so a restarted afox knows this nonce may have reached the agent.
-    withLog(ctx, ({ append }) => append({ kind: 'action', action: 'delivery', state: 'sending', ticket: s.ticket, attempt: s.attempt, role: a.role, assignment: a.id, nonce: a.nonce, revision: a.revision ?? null, sessionId: info.sessionId, owner: self() }))
     inFlightHere.add(a.nonce)
   }
   // One process per assignment; the next one resumes the role's session in a new process, so a cancelled or retired process is never reused.
@@ -692,12 +735,16 @@ export async function dispatch({ repo, ticket, bdArgs = [], agent, timeoutMs, ki
   let ended
   try {
     reply = await worker.prompt(brief(s, a), { timeoutMs, signal })
+  } catch (e) {
+    if (!busy) throw e
   } finally {
+    over = true
     ended = await worker.stop()
-    inFlightHere.delete(a.nonce) // what follows is synchronous up to its outcome line
+    if (opened) inFlightHere.delete(a.nonce) // what follows is synchronous up to its outcome line; a busy dispatch never added it
   }
   const session = opened ? { session: { id: opened.sessionId, method: opened.method, ...(opened.resumeFailed ? { resumeFailed: opened.resumeFailed } : {}), ...(worker.dropped() ? { droppedChunks: worker.dropped() } : {}) } } : {}
   notStopped.push(...ended.notStopped)
+  if (busy) return { ...busy, ...reaped, ...notStoppedOut() }
   const escaped = ended.maybeEscaped ? { maybeEscaped: ended.maybeEscaped } : {}
   const { notStopped: cancelLeft = [], ...cancelled } = reply.cancel ?? {}
   notStopped.push(...cancelLeft)
