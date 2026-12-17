@@ -4,9 +4,9 @@ import { test, beforeEach, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..')
@@ -158,6 +158,15 @@ test('an absent, dangling, old-root or own ~/.tmux.conf link is (re)pointed at c
     assert.equal(readlinkSync(join(home, '.tmux.conf')), OWN_CONF, name)
     assert.doesNotMatch(r.stderr, /not afox's/, name)
   }
+})
+
+test('a relative ~/.tmux.conf link to config/tmux.conf counts as afox\'s: no note, no change', () => {
+  const home = linkHome('relative', null)
+  const rel = relative(realpathSync(home), OWN_CONF)
+  symlinkSync(rel, join(home, '.tmux.conf'))
+  const r = launch(home)
+  assert.equal(readlinkSync(join(home, '.tmux.conf')), rel)
+  assert.doesNotMatch(r.stderr, /not afox's/)
 })
 
 test('a prompt that runs bin/board.mjs gets afox\'s absolute path, held or not', () => {

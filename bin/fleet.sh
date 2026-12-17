@@ -107,19 +107,14 @@ ROLES_FILE="${FLEET_ROLES:-roles.yml}"
 [[ "$ROLES_FILE" == */* ]] || ROLES_FILE="$DIR/config/$ROLES_FILE"
 [ -f "$ROLES_FILE" ] || { echo "missing $ROLES_FILE" >&2; exit 1 }
 
-# ~/.tmux.conf must symlink to this repo's tmux.conf (mouse on, prefix C-\).
-# A move/rename of this repo leaves a dangling link and tmux silently falls
-# back to stock defaults (mouse off, C-b) — re-point it on every run instead
-# of trusting a one-time manual symlink. Only touch it if it is absent, dangling
-# or already ours: a real file, or a link to another file (a dotfiles repo, say),
-# is the user's own config. A dry run changes nothing.
+# A moved repo leaves a dangling link and tmux silently drops to stock keys, so re-point absent, dangling or own links only.
 TMUX_CONF="$HOME/.tmux.conf"
 OWN_CONF="$DIR/config/tmux.conf"
 if [ ! -e "$TMUX_CONF" ] || [ -L "$TMUX_CONF" ]; then
   LINK="$(readlink "$TMUX_CONF" 2>/dev/null)" || LINK=""
-  if [ "$LINK" = "$OWN_CONF" ]; then
+  # Links made before tmux.conf moved to config/ still name the root copy: the elif re-points them too.
+  if [ "$LINK" = "$OWN_CONF" ] || { [ -e "$TMUX_CONF" ] && [ "${TMUX_CONF:A}" = "${OWN_CONF:A}" ]; }; then
     :
-  # Links made before tmux.conf moved to config/ still name the root copy: this re-points them too.
   elif [ ! -e "$TMUX_CONF" ] || [ "$LINK" = "$DIR/tmux.conf" ]; then
     if [ -n "$FLEET_DRY_RUN" ]; then
       echo "dry run: would link $TMUX_CONF to $OWN_CONF" >&2
@@ -353,7 +348,7 @@ if [ -f "$PIDFILE" ]; then
 fi
 nohup node "$COST_MJS" watch "$MANIFEST" >"${MANIFEST%.json}.log" 2>&1 &
 echo $! > "$PIDFILE"
-echo "cost monitor: fleet --cost, or $DIR/bin/fleet.sh --cost without the shell function   (log: ${MANIFEST%.json}.log)"
+echo "cost monitor: fleet --cost, or ${(q-)DIR}/bin/fleet.sh --cost without the shell function   (log: ${MANIFEST%.json}.log)"
 
 # Built with -d to avoid flicker, but the caller asked for it — so show it.
 tmux select-window -t "$NEW_WIN"

@@ -106,7 +106,7 @@ TMUX_CONF="$HOME/.tmux.conf"
 if [ -e "$TMUX_CONF" ] && [ ! -L "$TMUX_CONF" ]; then
   warn "$TMUX_CONF exists and is not a symlink — left alone; fleet.sh will warn too"
 else
-  say "fleet.sh re-points $TMUX_CONF at the repo's config/tmux.conf on every run"
+  say "fleet.sh links $TMUX_CONF to config/tmux.conf when it is absent, dangling or already afox's"
 fi
 
 printf '\nDone. Open a new shell (or: exec $SHELL), then from a repo:\n\n  fleet                            the fleet in config/roles.yml\n  FLEET_ROLES=roles.local.yml fleet    the local, zero-spend one\n\n'
