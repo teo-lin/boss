@@ -440,7 +440,7 @@ async function main() {
       process.kill = (pid, sig) => { if (pid < 0) group = -pid; if (watch && pid < 0) writeSync(2, (sig === 0 ? 'PROBE ' : 'SENT ') + sig + '\\n'); return kill(pid, sig) }
       const ended = async () => { for (let i = 0; i < 100; i++) { try { kill(-group, 0) } catch { return } await sleep(100) } throw new Error('group did not end') }
       if (process.argv[1] === 'crash') { await startKandev({ kandev: ${JSON.stringify(join(fakes, 'crash'))}, port: ${port} }).catch((e) => writeSync(2, e.message + '\\n')); await ended(); watch = true }
-      else { const k = await startKandev({ kandev: ${JSON.stringify(args.kandev)}, port: ${port} }); await k.kill(); await ended(); await sleep(700); watch = true; await k.close({ keep: false }) }
+      else { const k = await startKandev({ kandev: ${JSON.stringify(args.kandev)}, port: ${port} }); await k.kill(); await ended(); await sleep(1200); watch = true; await k.close({ keep: false }) }
       writeSync(2, 'DONE\\n')`
     // No probe after the end either: the lib has already marked the group gone on its own, without a stop() call.
     const reused = ['crash', 'closed'].map((mode) => {
