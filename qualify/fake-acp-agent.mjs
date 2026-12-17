@@ -41,6 +41,7 @@
 //     --pid-file <file>     append one JSON line { kind, pid } per child started, and one for this agent
 //     --helper-at-session   start a long-running helper at session/new, as a harness starts its engine
 //     --slow-ms <ms>        before answering a prompt, wait this long (a cancel ends the wait)
+//     --finish-on-hangup    when the client goes away mid-turn, finish and save the turn, then exit
 //     --log <file>          append every message in and out, for debugging
 //     --reply-extra <file>  JSON object { "<regex>": "<text>" }: the first regex that matches
 //                           the prompt appends its text after the nonce line
@@ -52,7 +53,7 @@
 // one-line reply with those tokens, like a well-behaved worker. Anything else gets a long tagged reply.
 
 import { spawn } from 'node:child_process'
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 
 const given = process.argv.slice(2)
@@ -85,6 +86,7 @@ const cfg = {
   doubleFork: opt('double-fork', '').split(',').filter(Boolean),
   pidFile: opt('pid-file', null),
   slowMs: Number(opt('slow-ms', 0)),
+  finishOnHangup: flag('finish-on-hangup'),
   helperAtSession: flag('helper-at-session'),
   log: opt('log', null),
   replyExtra: opt('reply-extra', null) ? Object.entries(JSON.parse(readFileSync(opt('reply-extra'), 'utf8'))) : [],
@@ -110,7 +112,9 @@ const nextSeq = () => (store.seq = Math.max(store.seq, readStore().seq) + 1)
 const save = () => {
   if (!cfg.state) return
   const disk = readStore()
-  writeFileSync(cfg.state, JSON.stringify({ seq: Math.max(disk.seq, store.seq), sessions: { ...disk.sessions, ...sessions } }, null, 1))
+  const tmp = `${cfg.state}.${process.pid}.tmp` // a rename, so a copy reading at the same time never sees half a file
+  writeFileSync(tmp, JSON.stringify({ seq: Math.max(disk.seq, store.seq), sessions: { ...disk.sessions, ...sessions } }, null, 1))
+  renameSync(tmp, cfg.state)
 }
 
 // --- JSON-RPC over stdio ----------------------------------------------------
@@ -365,4 +369,10 @@ process.stdin.on('data', (d) => {
     handle(msg).catch((e) => log('error', String(e?.stack || e)))
   }
 })
-process.stdin.on('end', () => process.exit(0))
+process.stdin.on('end', async () => {
+  if (cfg.finishOnHangup) {
+    process.stdout.on('error', () => {}) // the client is gone; its pipe is closed
+    while (active.size) await sleep(50)
+  }
+  process.exit(0)
+})
