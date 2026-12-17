@@ -1,0 +1,43 @@
+src/gate/gate.mjs
+  s_f58c0d0d350d46::t_22720b6422a9bc 162-173
+  s_f58c0d0d350d46::t_cfb172d06f1ea4 161
+src/gate/service.mjs
+  s_f58c0d0d350d46::t_14f3b86ddafe2e 529-534,576
+  s_f58c0d0d350d46::t_ee8a47fe8cf82e 446,472-476,478,481-482,496-528,535-537,555-560,575,577-578,584,586,594,598,603
+  s_f58c0d0d350d46::t_9b9ebda11207a0 573-574
+  s_f58c0d0d350d46::t_a79057d1c6fdea 572
+qualify/fake-acp-agent.mjs
+  s_f58c0d0d350d46::t_0f244c7e5ef2dc 28-32,76-79,245-246,298-299,328-333,338
+  s_f58c0d0d350d46::t_c4dcbaeceb3dd9 48-49,58-60
+  s_f58c0d0d350d46::t_e57024c4038d6e 10
+src/gate/acp.mjs
+  s_f58c0d0d350d46::t_971ea4fa29555a 197-204,217-219,258-261,268-277,280,282,295-298,302,319,331,347
+src/gate/gate.test.mjs
+  s_f58c0d0d350d46::t_19c42a1596c47e 212-227
+src/gate/service.test.mjs
+  s_f58c0d0d350d46::t_cbc53766096fc9 771,774
+  s_f58c0d0d350d46::t_e075653149f1cb 14
+  s_f58c0d0d350d46::t_cfaaec68bb71d2 470,490-493,495-521,525,529-530,536-554
+  s_f58c0d0d350d46::t_a9ad1c882bb998 933-1074,1078-1104
+  s_f58c0d0d350d46::t_1a449996576ed4 1075-1077
+  s_f58c0d0d350d46::t_59de26e58d60e8 1105-1126
+PLAN.md
+  s_f58c0d0d350d46::t_6c6b03362ae073 1866,1869,1885-1906
+  s_f58c0d0d350d46::t_bd289d2305730c 1728,1749,1883
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "ce28d30052eb78cf8220e28aaf1eda36bada4bb2",
+  "prompts": {},
+  "sessions": {
+    "s_f58c0d0d350d46": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "b586cf46-75de-4fd7-a017-c2ba9e0fa67e",
+        "model": "unknown"
+      },
+      "human_author": "teolin <85103697+teo-lin@users.noreply.github.com>"
+    }
+  }
+}
