@@ -3,7 +3,7 @@
   "private": true,
   "description": "tmux fleet of agent panes, one role each",
   "scripts": {
-    "test": "node --test src/fleet/fleet.test.mjs src/config/config.test.mjs"
+    "test": "node --test src/fleet/fleet.test.mjs src/config/config.test.mjs src/gate/"
   },
   "dependencies": {
     "yaml": "2.9.1",

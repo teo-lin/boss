@@ -285,7 +285,7 @@ The nine closed tickets are mostly Windows fixes (CRLF checkout, path form, doub
 
 - MSYS2 is at `<msys2>` with `tmux.exe` and `zsh.exe`. tmux is not on the Git Bash PATH (it lives inside MSYS2). WSL is not installed.
 - The launcher files `fleet`, `fleet.cmd` and `fleet-launch.sh` are in `~/.local/bin` (PATH not checked).
-- `.env` has a `FLEET_ROLES` line; I did not print the file. `setup/windows.sh` sets it to `config/roles.local.yml` (zero spend) when absent, so a bare `fleet` is probably free. Confirm with `FLEET_DRY_RUN=1` before running.
+- `.env` has a `FLEET_ROLES` line; I did not print the file. `setup/windows.sh` sets it to the bare name `roles.local.yml`, looked up in `config/` (zero spend), when absent, so a bare `fleet` is probably free. Confirm with `FLEET_DRY_RUN=1` before running.
 - Provider CLIs on the Git Bash PATH: `claude`, `codex`, `goose`, `bd`, `node` yes; `devin`, `gemini`, `opencode` no. `config/roles.yml` needs `devin` for TESTER, so `bin/fleet.sh` should stop before spawning anything. The local profile needs only goose.
 - Ollama has `qwen3:8b` pulled (5.2 GB). **My `ollama list` check started the Ollama app**, and `ollama app.exe` and `ollama.exe` were running afterwards. Quit it from the tray if you do not want it.
 - Never run `fleet` here without asking: each pane is a full agent session (about 5x the tokens), and `codex`, `devin` and `gemini` panes start held.
@@ -808,7 +808,7 @@ Still valid. "Codex" marks Codex's observations on an isolated tmux 3.7c server 
 - **On Windows, Claude and codex spend reads $0.** The manifest stores the repo path in POSIX form (`/c/...`), so the Claude project folder `src/cost/cost.mjs` computes doesn't exist, and codex's working-directory comparison fails the same way. (Claude)
 - **A fresh POSIX checkout can't run the installer** (`setup.sh:18`). Git records `setup.sh` as executable but both platform scripts as not executable, and the dispatcher runs them directly. Setup also doesn't check for zsh on Linux, which `bin/fleet.sh` requires. (Codex)
 - **Closing the terminal can end unrelated work** (`bin/fleet.sh:256`). `destroy-unattached` is set on the caller's whole session and never reverted. (Codex, Claude)
-- **`~/.tmux.conf` is re-pointed even when it is the user's own symlink, even in a dry run** (`bin/fleet.sh:85-93`). (Claude)
+- **`~/.tmux.conf` is re-pointed even when it is the user's own symlink, even in a dry run** (`bin/fleet.sh:110-123`). (Claude)
 
 **P2**
 

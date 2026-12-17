@@ -113,7 +113,11 @@ Updating from the flat layout (before `bin/`, `src/` and `config/`): your `fleet
 still calls `./fleet.sh` at the root, which now only hands over to `bin/fleet.sh`, so nothing
 breaks. Re-run `./setup.sh` to point the function at `bin/fleet.sh` directly. The next `fleet`
 run re-points `~/.tmux.conf` at `config/tmux.conf`. A bare `FLEET_ROLES=roles.local.yml`
-in `.env` is now looked up in `config/`.
+in `.env` is now looked up in `config/`. Three cases need a hand edit:
+
+- `FLEET_ROLES` in `.env` holds a full path to the old root file: change it to the bare name or to the `config/` path.
+- Your own profile kept at the root and named bare: move it into `config/`, or name it by path.
+- A `fleet()` line you wrote yourself, outside setup's `# >>> tmux fleet >>>` markers: setup does not remove it. Re-run `./setup.sh` (its function comes later, so it wins) and delete the old line.
 
 Requires tmux, node, npm and zsh with the `zsh/system` module (`bin/fleet.sh` is a zsh script and uses `zsystem flock`), on every platform, whatever your login shell is. `setup.sh` checks all four.
 
