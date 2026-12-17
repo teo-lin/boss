@@ -1,0 +1,29 @@
+src/fleet/fleet.test.mjs
+  s_f58c0d0d350d46::t_d5aa6df409fcd7 163-164,166-171
+  s_f58c0d0d350d46::t_9df108ba4e46fa 7,165
+  s_f58c0d0d350d46::t_952a853e3d584c 9
+bin/fleet.sh
+  s_f58c0d0d350d46::t_e3c0840170e530 351
+  s_f58c0d0d350d46::t_afd26d28ba3b52 115
+  s_f58c0d0d350d46::t_cdb78bd8b05074 110,116
+src/fleet/hold.sh
+  s_f58c0d0d350d46::t_293eef18ba6cf5 16-17
+setup/macos.sh
+  s_f58c0d0d350d46::t_1f7eab883bf3b6 109
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "041368f6f5b893416197fe111ec9e86c16a8fa43",
+  "prompts": {},
+  "sessions": {
+    "s_f58c0d0d350d46": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "b586cf46-75de-4fd7-a017-c2ba9e0fa67e",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "teolin <85103697+teo-lin@users.noreply.github.com>"
+    }
+  }
+}
