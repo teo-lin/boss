@@ -1,0 +1,23 @@
+README.md
+  s_f58c0d0d350d46::t_811c8a064834eb 116-120
+PLAN.md
+  s_f58c0d0d350d46::t_fe11b7a54b2fe6 288,811
+package.json
+  s_f58c0d0d350d46::t_4153969d3ee7bb 6
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "d2f2d0c554472d0f6e5a2f34e36eebb017cf672d",
+  "prompts": {},
+  "sessions": {
+    "s_f58c0d0d350d46": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "b586cf46-75de-4fd7-a017-c2ba9e0fa67e",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "teolin <85103697+teo-lin@users.noreply.github.com>"
+    }
+  }
+}
