@@ -538,6 +538,20 @@ export function logSession(ctx, role, named, info, extra = {}) {
 // A cancelled, rejected or interrupted delivery: the next one gets a new nonce.
 const deliveredBefore = (records, id) => records.some((r) => (r.kind === 'action' && ['session', 'dispatch'].includes(r.action) && r.assignment === id) || (r.kind === 'event' && r.event.type === 'report' && r.event.delivery === id))
 
+const tick = (ms) => new Promise((res) => setTimeout(res, ms))
+
+// The lock wait and the reap are synchronous, so a SIGINT handler runs only at a yield: wait here, where it can.
+async function abortedBeforeTurn(ctx, signal) {
+  const file = logPath(ctx.repo, ctx.ticket)
+  for (let i = 0, live = true; i < 600 && live && !signal?.aborted; i++) {
+    if (i % 20 === 0) live = lockedByLiveProcess(file)
+    else live = existsSync(`${file}.lock`)
+    if (live) await tick(50)
+  }
+  await new Promise((res) => setImmediate(res)) // after the poll phase, where a pending signal is handled
+  return Boolean(signal?.aborted)
+}
+
 // Only a lost worker, or one whose replies were rejected rejectLimit times or whose turns were cancelled cancelLimit times, gets a successor (and counts toward the retry limit).
 export async function dispatch({ repo, ticket, bdArgs = [], agent, timeoutMs, killGraceMs, cancelGraceMs, signal }) {
   const ctx = { repo, ticket, bdArgs }
@@ -552,6 +566,7 @@ export async function dispatch({ repo, ticket, bdArgs = [], agent, timeoutMs, ki
   if (!need) return { outcome: 'closed', decision: state.decision, ...reaped, ...notStoppedOut() }
   if (need.blocked) return { outcome: 'blocked', reason: need.blocked, ...reaped, ...notStoppedOut() }
   const waiting = need.waitingOn[0]
+  if (await abortedBeforeTurn(ctx, signal)) return { outcome: 'cancelled', beforeTurn: true, ...reaped, ...notStoppedOut() }
   const spent = waiting && (lostBefore(records, waiting) || rejections(records, waiting) >= (state.policy.rejectLimit ?? Infinity) || cancels(records, waiting) >= (state.policy.cancelLimit ?? POLICY.cancelLimit))
   let s = state
   let a
@@ -574,6 +589,8 @@ export async function dispatch({ repo, ticket, bdArgs = [], agent, timeoutMs, ki
     s = r.state
     a = r.assignment
   }
+  await new Promise((res) => setImmediate(res))
+  if (signal?.aborted) return { outcome: 'cancelled', beforeTurn: true, assignment: a.id, ...reaped, ...notStoppedOut() } // no worker, so no cancel to count
   // A new owner after a loss also gets a new session: the old one may be what failed (it repeated a rejected reply).
   const named = namedSession(ctx, a.role, { agent, cwd: repo }, anchored)
   if (a.supersedes && !anchored.some((r) => r.kind === 'action' && r.action === 'session' && r.assignment === a.id)) named.resume = null
