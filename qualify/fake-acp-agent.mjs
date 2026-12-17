@@ -29,6 +29,13 @@
 //     --delay-ready <ms>    wait before answering initialize
 //     --exit-after-accept   exit as soon as a prompt arrives (disconnect after acceptance)
 //     --child-job           start a detached child process per prompt and leave it running
+//     --child-sleep         start 'sleep 300' per prompt in the agent's own group, like a shell tool
+//     --double-fork <modes> per prompt, a child that starts a grandchild and exits at once, so the
+//                           grandchild is re-parented to launchd or init; modes, comma-separated:
+//                           same-group (it stays in the agent's group) | new-session (setsid)
+//     --pid-file <file>     append one JSON line { kind, pid } per child started, and one for this agent
+//     --helper-at-session   start a long-running helper at session/new, as a harness starts its engine
+//     --slow-ms <ms>        before answering a prompt, wait this long (a cancel ends the wait)
 //     --log <file>          append every message in and out, for debugging
 //     --reply-extra <file>  JSON object { "<regex>": "<text>" }: the first regex that matches
 //                           the prompt appends its text after the nonce line
@@ -61,6 +68,11 @@ const cfg = {
   delayReady: Number(opt('delay-ready', 0)),
   exitAfterAccept: flag('exit-after-accept'),
   childJob: flag('child-job'),
+  childSleep: flag('child-sleep'),
+  doubleFork: opt('double-fork', '').split(',').filter(Boolean),
+  pidFile: opt('pid-file', null),
+  slowMs: Number(opt('slow-ms', 0)),
+  helperAtSession: flag('helper-at-session'),
   log: opt('log', null),
   replyExtra: opt('reply-extra', null) ? Object.entries(JSON.parse(readFileSync(opt('reply-extra'), 'utf8'))) : [],
   ticket: opt('ticket', null),
@@ -147,6 +159,31 @@ function startChildJob() {
   return child.pid
 }
 
+function startHelper() {
+  const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 600000)'], { stdio: 'ignore' })
+  child.unref()
+  return child.pid
+}
+
+const notePid = (kind, pid) => { if (cfg.pidFile) appendFileSync(cfg.pidFile, JSON.stringify({ kind, pid }) + '\n') }
+
+function startSleep() {
+  const child = spawn('sleep', ['300'], { stdio: 'ignore' })
+  child.unref()
+  return child.pid
+}
+
+// The middle process exits as soon as the grandchild runs, so no parent link leads from this agent to it.
+function doubleFork(newSession) {
+  const code = `const c = require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 600000)'], { detached: ${newSession}, stdio: 'ignore' }); process.stdout.write(String(c.pid), () => process.exit(0))`
+  return new Promise((resolve) => {
+    const mid = spawn(process.execPath, ['-e', code], { stdio: ['ignore', 'pipe', 'ignore'] })
+    let out = ''
+    mid.stdout.on('data', (d) => { out += d })
+    mid.on('close', () => resolve(Number(out) || null))
+  })
+}
+
 async function handlePrompt(id, { sessionId, prompt }) {
   const s = sessions[sessionId]
   if (!s) return fail(id, -32602, `unknown session ${sessionId}`)
@@ -183,10 +220,14 @@ async function handlePrompt(id, { sessionId, prompt }) {
 
   if (cfg.childJob) {
     const pid = startChildJob()
+    notePid('detached', pid)
     const piece = `[p${turn.seq}] CHILD-PID ${pid} `
     say(sessionId, piece)
     reply += piece
   }
+  if (cfg.childSleep) notePid('sleep', startSleep())
+  for (const mode of cfg.doubleFork) notePid(`double-fork ${mode}`, await doubleFork(mode === 'new-session'))
+  for (const t0 = Date.now(); Date.now() - t0 < cfg.slowMs && !turn.cancelled;) await sleep(50)
 
   const answerTo = cfg.staleAnswer && s.cancelled ? s.cancelled : { seq: turn.seq, text }
   const nonce = answerTo.text.match(/NONCE-[A-Z0-9]+/)
@@ -254,6 +295,7 @@ async function handle(msg) {
     case 'session/new': {
       const sessionId = `fake-${randomUUID()}`
       sessions[sessionId] = { cwd: params.cwd, history: [], cancelled: null }
+      if (cfg.helperAtSession) notePid('helper', startHelper())
       save()
       return respond(id, { sessionId })
     }
@@ -286,6 +328,7 @@ async function handle(msg) {
 
 // The pid lets a test check that stopping a session ends this process.
 log('start', { pid: process.pid })
+notePid('agent', process.pid)
 
 let buf = ''
 process.stdin.setEncoding('utf8')

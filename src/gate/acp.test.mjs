@@ -2,11 +2,31 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { descendants, descendantsIn, killCommand, parseCreationDate, parseProcStat, parseStartTimes, processTableCommand, startedAt, startTimeCommand, stopProblems, stopTree, windowsTreeIn } from './acp.mjs'
+import { descendants, descendantsIn, killCommand, orphansIn, parseCreationDate, parseProcStat, parseStartTimes, processTableCommand, startedAt, startTimeCommand, stopProblems, stopTree, windowsTreeIn } from './acp.mjs'
 
 test('descendants are found through a parent line that has no args', () => {
   const table = '  10     1    10 afox-worker\n  11    10    10\n  12    11    12 sleep 600\n  13     1    13 other'
   assert.deepEqual(descendantsIn(table, 10), [{ pid: 11, group: 10, args: '' }, { pid: 12, group: 12, args: 'sleep 600' }])
+})
+
+test('with groups, a double-forked member of the worker\'s group, or of a found leader\'s group, is found; another group is not', () => {
+  const table = [
+    '  10     1    10 afox-worker', '  11    10    11 setsid-child', '  20     1    10 orphan-in-worker-group',
+    '  21     1    11 orphan-in-child-group', '  30     1    30 daemon', '  31    30    30 daemon-child', '  40     1    40 other',
+  ].join('\n')
+  assert.deepEqual(descendantsIn(table, 10).map((d) => d.pid), [11])
+  assert.deepEqual(descendantsIn(table, 10, { groups: true }).map((d) => d.pid).sort(), [11, 20, 21])
+})
+
+test('orphans: same-user processes re-parented to PID 1 that started since the given time, minus known PIDs and macOS system services', () => {
+  const table = [
+    '  50     1   501 Thu Dec 17 10:00:05 2026 sleep 600', '  51     1   501 Thu Dec 17 09:59:59 2026 older',
+    '  52     1     0 Thu Dec 17 10:00:06 2026 root-owned', '  53    10   501 Thu Dec 17 10:00:06 2026 has-a-parent',
+    '  54     1   501 Thu Dec 17 10:00:00 2026 same-second', '  55     1   501 Thu Dec 17 10:00:07 2026 known',
+    '  56     1   501 Thu Dec 17 10:00:07 2026 /System/Library/PrivateFrameworks/X.framework/XPCServices/Y', '  57     1   501 Thu Dec 17 10:00:07 2026 /usr/libexec/z',
+  ].join('\n')
+  const since = Date.parse('2026-12-17T10:00:00.700Z')
+  assert.deepEqual(orphansIn(table, { since, uid: 501, skip: new Set([55]) }), [{ pid: 50, args: 'sleep 600' }, { pid: 54, args: 'same-second' }])
 })
 
 test('on Linux, the start value is field 22 of /proc/<pid>/stat, even when the command name holds spaces and parentheses', () => {

@@ -1,4 +1,4 @@
-// One assignment, one ACP worker process; resolves only after it exits, so no worker outlives a call.
+// ACP workers over stdio: a turn can be cancelled and the worker kept for the next one; askOnce resolves only after its worker exits.
 
 import { spawn, spawnSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
@@ -147,86 +147,181 @@ export function startTimes(pids, platform = process.platform) {
 
 export const startedAt = (pid) => startTimes([pid]).get(Number(pid)) ?? null
 
-// Every descendant of pid by parent link, as { pid, group, args }, detached ones included (POSIX; Windows returns none).
-export function descendants(pid, windows = WINDOWS) {
+// Every descendant of pid, as { pid, group, args }, detached ones included (POSIX only); groups adds the groups pid and found leaders lead, so only while pid is alive.
+export function descendants(pid, windows = WINDOWS, { groups = false } = {}) {
   if (windows) return []
-  return descendantsIn(spawnSync('ps', ['-A', '-ww', '-o', 'pid=,ppid=,pgid=,args='], { encoding: 'utf8' }).stdout, pid)
+  return descendantsIn(spawnSync('ps', ['-A', '-ww', '-o', 'pid=,ppid=,pgid=,args='], { encoding: 'utf8' }).stdout, pid, { groups })
 }
 
-// A line with no args (a zombie, a kernel thread) still links its children.
-export function descendantsIn(table, pid) {
+// A line with no args (a zombie, a kernel thread) still links its children. A group member whose parent exited (a double fork) is found only through its group.
+export function descendantsIn(table, pid, { groups = false } = {}) {
   const children = new Map()
+  const members = new Map()
   for (const line of String(table ?? '').split('\n')) {
     const m = line.trim().match(/^(\d+)\s+(\d+)\s+(\d+)(?:\s+(.*))?$/)
     if (!m) continue
     const [child, parent, group] = m.slice(1, 4).map(Number)
-    children.set(parent, [...(children.get(parent) ?? []), { pid: child, group, args: m[4] ?? '' }])
+    const p = { pid: child, group, args: m[4] ?? '' }
+    children.set(parent, [...(children.get(parent) ?? []), p])
+    if (child !== group) members.set(group, [...(members.get(group) ?? []), p])
   }
   const found = []
-  for (const todo = [pid]; todo.length;) for (const c of children.get(todo.pop()) ?? []) { found.push(c); todo.push(c.pid) }
+  const seen = new Set([Number(pid)])
+  for (const todo = [{ pid: Number(pid), group: Number(pid) }]; todo.length;) {
+    const at = todo.pop()
+    const next = [...(children.get(at.pid) ?? []), ...(groups && at.pid === at.group ? members.get(at.pid) ?? [] : [])]
+    for (const c of next) if (!seen.has(c.pid)) { seen.add(c.pid); found.push(c); todo.push(c) }
+  }
   return found
 }
 
-export function askOnce({ command, cwd, prompt, timeoutMs = 120_000, killGraceMs = 2_000, onSpawn, beforeStop }) {
-  return new Promise((resolve) => {
-    const [cmd, ...args] = command
-    const p = spawn(cmd, args, { cwd, stdio: ['pipe', 'pipe', 'ignore'], detached: !WINDOWS })
-    if (p.pid) onSpawn?.(p.pid) // a throw here rejects the call; onSpawn stops the worker first
-    const pending = new Map()
-    let buf = ''
-    let id = 0
-    let text = ''
-    let done = false
-    const notStopped = []
-    // pinned: Node holds the child's process handle until its exit is handled, and stopTree is synchronous, so the PID cannot be reused meanwhile.
-    const signal = (sig) => { const left = stopProblems(stopTree(p.pid, sig, { pinned: true })); if (left) notStopped.push(left) }
-    const settle = (result) => resolve(notStopped.length ? { ...result, notStopped } : result)
+// Same-user processes re-parented to launchd or init since `since` (ms), as a double-forked child is, minus macOS system services; reported, never stopped.
+export function orphansIn(table, { since, uid, skip = new Set() }) {
+  const found = []
+  const from = Math.floor(since / 1000) * 1000
+  for (const line of String(table ?? '').split('\n')) {
+    const m = line.trim().match(/^(\d+)\s+(\d+)\s+(\d+)\s+(\w{3} \w{3}\s+\d+ \d{2}:\d{2}:\d{2} \d{4})(?:\s+(.*))?$/)
+    if (!m || m[2] !== '1' || Number(m[3]) !== uid || skip.has(Number(m[1])) || /^\/(System|usr\/libexec)\//.test(m[5] ?? '')) continue
+    const t = Date.parse(`${m[4]} UTC`)
+    if (Number.isFinite(t) && t >= from) found.push({ pid: Number(m[1]), args: m[5] ?? '' })
+  }
+  return found
+}
 
-    const finish = (result) => {
-      if (done) return
-      done = true
+export function orphans(since, skip = new Set(), windows = WINDOWS) {
+  if (windows || since == null) return []
+  const r = spawnSync('ps', ['-A', '-ww', '-o', 'pid=,ppid=,uid=,lstart=,args='], { encoding: 'utf8', env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' } })
+  return orphansIn(r.stdout, { since, uid: process.getuid(), skip: new Set([process.pid, ...skip]) })
+}
+
+// One ACP worker: a cancelled turn leaves it running for the next turn; stop() ends it and its group. afterCancel runs once a cancelled turn ended or its grace ran out.
+export function openWorker({ command, cwd, killGraceMs = 2_000, onSpawn, beforeStop, onTurn, afterCancel }) {
+  const [cmd, ...args] = command
+  const p = spawn(cmd, args, { cwd, stdio: ['pipe', 'pipe', 'ignore'], detached: !WINDOWS })
+  if (p.pid) onSpawn?.(p.pid) // a throw here reaches the caller; onSpawn stops the worker first
+  const pending = new Map()
+  const notStopped = []
+  let buf = ''
+  let id = 0
+  let text = ''
+  let gone = null
+  let session = null
+  let turn = null
+  let stopping = null
+  // pinned: Node holds the child's process handle until its exit is handled, and stopTree is synchronous, so the PID cannot be reused meanwhile.
+  const signal = (sig) => { const left = stopProblems(stopTree(p.pid, sig, { pinned: true })); if (left) notStopped.push(left) }
+  const running = () => Boolean(p.pid) && p.exitCode === null && p.signalCode === null
+
+  const end = (why) => {
+    gone ??= why
+    for (const res of pending.values()) res({ error: { message: gone } })
+    pending.clear()
+  }
+  p.on('error', (e) => end(e.message))
+  p.on('exit', (code, sig) => {
+    if (!WINDOWS) signal('SIGKILL') // the group may outlive its leader; only here, before the PID can be reused
+    end(`the worker exited (${sig ?? code}) before replying`)
+  })
+  p.stdin.on('error', () => {}) // a worker that already exited; the exit handler reports it
+
+  const write = (msg) => { if (!gone) p.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...msg }) + '\n') }
+  const request = (method, params) => new Promise((res) => {
+    if (gone) return res({ error: { message: gone } })
+    const i = ++id
+    pending.set(i, res)
+    write({ id: i, method, params })
+  })
+
+  p.stdout.setEncoding('utf8')
+  p.stdout.on('data', (d) => {
+    buf += d
+    let i
+    while ((i = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, i)
+      buf = buf.slice(i + 1)
+      let m
+      try { m = JSON.parse(line) } catch { continue }
+      if (m.id !== undefined && !m.method) { pending.get(m.id)?.(m); pending.delete(m.id) }
+      else if (m.method === 'session/request_permission') {
+        const no = m.params?.options?.find((o) => String(o.kind).startsWith('reject')) // unattended: decline, never grant
+        write({ id: m.id, result: { outcome: no ? { outcome: 'selected', optionId: no.optionId } : { outcome: 'cancelled' } } })
+      }
+      else if (m.method === 'session/update' && m.params?.update?.sessionUpdate === 'agent_message_chunk') text += m.params.update.content?.text ?? ''
+    }
+  })
+
+  const open = () => (session ??= (async () => {
+    const init = await request('initialize', { protocolVersion: 1, clientCapabilities: {} })
+    if (init.error) return { lost: gone ?? `initialize failed: ${init.error.message}` }
+    const s = await request('session/new', { cwd, mcpServers: [] })
+    if (s.error) return { lost: gone ?? `session/new failed: ${s.error.message}` }
+    return { sessionId: s.result.sessionId }
+  })())
+
+  // ACP: the client sends session/cancel; the agent ends the running session/prompt with stopReason "cancelled".
+  async function cancel({ graceMs = 2_000 } = {}) {
+    const t = turn
+    if (!t) return { stopReason: null, acknowledged: false, idle: 'no turn is running; nothing was stopped' }
+    const s = await session // a turn exists only once its session is open
+    write({ method: 'session/cancel', params: { sessionId: s.sessionId } })
+    let timer
+    const r = await Promise.race([t.reply, new Promise((res) => { timer = setTimeout(() => res(null), graceMs) })])
+    clearTimeout(timer)
+    const stopReason = r?.result?.stopReason ?? null
+    let children = {}
+    try { children = afterCancel?.() ?? {} } catch (e) { children = { afterCancelFailed: e.message } }
+    return { stopReason, acknowledged: stopReason === 'cancelled', ...children }
+  }
+
+  async function prompt(message, { timeoutMs = 120_000, signal: abort, cancelGraceMs = 2_000 } = {}) {
+    if (turn) throw new Error('a turn is already running on this worker')
+    let timer
+    let onAbort
+    const interrupt = new Promise((res) => {
+      timer = setTimeout(() => res('timeout'), timeoutMs)
+      onAbort = () => res('cancel')
+      if (abort?.aborted) onAbort()
+      else abort?.addEventListener('abort', onAbort, { once: true })
+    })
+    const late = (why) => (why === 'timeout' ? { lost: `no reply within ${timeoutMs} ms` } : { cancelled: true })
+    try {
+      const s = await Promise.race([open(), interrupt])
+      if (typeof s === 'string') return { ...late(s), text: '' }
+      if (s.lost) return s
+      text = ''
+      try { onTurn?.() } catch {}
+      turn = { reply: request('session/prompt', { sessionId: s.sessionId, prompt: [{ type: 'text', text: message }] }) }
+      const r = await Promise.race([turn.reply, interrupt])
+      if (typeof r === 'string') {
+        return { ...late(r), text, cancel: await cancel({ graceMs: cancelGraceMs }) }
+      }
+      if (r.error) return { lost: gone ?? `session/prompt failed: ${r.error.message}` }
+      return { text, stopReason: r.result?.stopReason }
+    } finally {
       clearTimeout(timer)
+      abort?.removeEventListener('abort', onAbort)
+      turn = null
+    }
+  }
+
+  function stop() {
+    return (stopping ??= new Promise((resolve) => {
       try { beforeStop?.() } catch {}
-      if (!p.pid || p.exitCode !== null || p.signalCode !== null) { if (!WINDOWS) signal('SIGKILL'); return settle(result) }
+      const settle = () => resolve({ notStopped })
+      if (!running()) return settle() // reaped: its group was killed in the exit handler, and the PID may be reused now
       const hard = setTimeout(() => signal('SIGKILL'), killGraceMs)
-      p.once('exit', () => { clearTimeout(hard); if (!WINDOWS) signal('SIGKILL'); settle(result) }) // the group may outlive its leader
+      p.once('exit', () => { clearTimeout(hard); settle() })
       p.stdin.end()
       signal('SIGTERM')
-    }
-    const timer = setTimeout(() => finish({ lost: `no reply within ${timeoutMs} ms` }), timeoutMs)
-    p.on('error', (e) => finish({ lost: e.message }))
-    p.on('exit', (code, signal) => finish({ lost: `the worker exited (${signal ?? code}) before replying` }))
-    p.stdin.on('error', () => {}) // a worker that already exited; the exit handler reports it
+    }))
+  }
 
-    const write = (msg) => p.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...msg }) + '\n')
-    const req = (method, params) => new Promise((res) => { const i = ++id; pending.set(i, res); write({ id: i, method, params }) })
+  return { pid: p.pid, running, prompt, cancel, stop }
+}
 
-    p.stdout.setEncoding('utf8')
-    p.stdout.on('data', (d) => {
-      buf += d
-      let i
-      while ((i = buf.indexOf('\n')) >= 0) {
-        const line = buf.slice(0, i)
-        buf = buf.slice(i + 1)
-        let m
-        try { m = JSON.parse(line) } catch { continue }
-        if (m.id !== undefined && !m.method) { pending.get(m.id)?.(m); pending.delete(m.id) }
-        else if (m.method === 'session/request_permission') {
-          const no = m.params?.options?.find((o) => String(o.kind).startsWith('reject')) // unattended: decline, never grant
-          write({ id: m.id, result: { outcome: no ? { outcome: 'selected', optionId: no.optionId } : { outcome: 'cancelled' } } })
-        }
-        else if (m.method === 'session/update' && m.params?.update?.sessionUpdate === 'agent_message_chunk') text += m.params.update.content?.text ?? ''
-      }
-    })
-
-    ;(async () => {
-      const init = await req('initialize', { protocolVersion: 1, clientCapabilities: {} })
-      if (init.error) return finish({ lost: `initialize failed: ${init.error.message}` })
-      const s = await req('session/new', { cwd, mcpServers: [] })
-      if (s.error) return finish({ lost: `session/new failed: ${s.error.message}` })
-      const r = await req('session/prompt', { sessionId: s.result.sessionId, prompt: [{ type: 'text', text: prompt }] })
-      if (r.error) return finish({ lost: `session/prompt failed: ${r.error.message}` })
-      finish({ text, stopReason: r.result?.stopReason })
-    })()
-  })
+export async function askOnce({ command, cwd, prompt, timeoutMs = 120_000, killGraceMs = 2_000, onSpawn, beforeStop }) {
+  const w = openWorker({ command, cwd, killGraceMs, onSpawn, beforeStop })
+  const reply = await w.prompt(prompt, { timeoutMs })
+  const { notStopped } = await w.stop()
+  return notStopped.length ? { ...reply, notStopped } : reply
 }

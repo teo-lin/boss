@@ -11,7 +11,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { startedAt } from './acp.mjs'
 import { POLICY } from './gate.mjs'
-import { anchor, brief, close, confirmAnchor, dispatch, load, logPath, merge, parseReply, reap, record, reopen, start, status } from './service.mjs'
+import { anchor, brief, close, confirmAnchor, dispatch, load, logPath, merge, parseReply, reap, record, reopen, start, startWorker, status } from './service.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const FAKE = join(HERE, '..', '..', 'qualify', 'fake-acp-agent.mjs')
@@ -452,6 +452,152 @@ test('a child that detaches from the worker\'s process group is recorded and sto
   assert.equal(lost.outcome, 'lost')
   const orphan = Number(readFileSync(childFile, 'utf8'))
   await until(() => !alive(orphan), 5_000, 'the detached child to stop with its worker')
+})
+
+// --- cancel (afox-zlt) ----------------------------------------------------------------
+const noted = (file) => (existsSync(file) ? readFileSync(file, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [])
+const pidOf = (file, kind) => noted(file).find((n) => n.kind === kind)?.pid
+// Live per ps, zombies left out: what a user would see still running.
+const live = (pids) => sh('ps', ['-o', 'pid=,stat=', '-p', pids.join(',')], root, false).out.split('\n').map((l) => l.trim().split(/\s+/)).filter(([, st]) => st && !st.startsWith('Z')).map(([pid]) => Number(pid))
+const SLOW = ['--chunks', '600', '--chunk-ms', '100']
+// A process of the test, not of any worker, re-parented to launchd or init in a new session; returns its PID.
+function orphan() {
+  const code = "const c = require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 600000)'], { detached: true, stdio: 'ignore' }); process.stdout.write(String(c.pid), () => process.exit(0))"
+  return Number(sh(process.execPath, ['-e', code], root).out)
+}
+const posixOnly = { skip: skip || (process.platform === 'win32' && 'POSIX only') }
+
+test('a cancel ends the turn as cancelled, stops the children it started (a detached one too), keeps the worker and what it had before the turn; a stop leaves nothing (POSIX)', posixOnly, async () => {
+  const p = project('cancel')
+  begin(p)
+  const file = join(root, 'cancel-children.jsonl')
+  const w = startWorker(ctx(p), { agent: [process.execPath, FAKE, '--helper-at-session', '--child-sleep', '--child-job', '--pid-file', file, ...SLOW] })
+  let stranger
+  try {
+    const turn = w.prompt('a long task', { timeoutMs: 60_000 })
+    await until(() => pidOf(file, 'sleep') && pidOf(file, 'detached'), 10_000, 'the two children')
+    stranger = orphan() // not the worker's: it must survive the cancel
+    const kids = [pidOf(file, 'sleep'), pidOf(file, 'detached')]
+    const helper = pidOf(file, 'helper')
+    assert.equal(live([...kids, helper]).length, 3)
+    const c = await w.cancel()
+    assert.equal(c.stopReason, 'cancelled')
+    assert.equal(c.acknowledged, true)
+    assert.deepEqual(c.stopped.sort(), kids.sort())
+    assert.equal((await turn).stopReason, 'cancelled')
+    await until(() => live(kids).length === 0, 5_000, 'both children to stop')
+    assert.deepEqual(live([w.pid, helper, stranger]).sort(), [w.pid, helper, stranger].sort(), 'the worker, its pre-turn helper and the stranger are kept')
+
+    const next = await w.prompt('NONCE-NEXT1 answer this one', { timeoutMs: 10_000 })
+    assert.equal(next.stopReason, 'end_turn')
+    assert.match(next.text, /NONCE-NEXT1/)
+    const idle = await w.cancel() // the turn has ended: a cancel now stops nothing
+    assert.equal(idle.stopped, undefined)
+    assert.ok(idle.idle)
+    const second = noted(file).filter((n) => ['sleep', 'detached'].includes(n.kind)).slice(2).map((n) => n.pid)
+    assert.equal(live(second).length, 2)
+    const all = noted(file).map((n) => n.pid)
+    assert.equal(all.length, 6) // the agent, its helper, and two children per turn
+    await w.stop()
+    await until(() => live(all).length === 0, 5_000, 'no process left after the stop')
+    assert.deepEqual(live([stranger]), [stranger])
+    assert.deepEqual(readdirSync(dirname(logPath(p.repo, p.ticket))).filter((n) => n.includes('.worker-')), [])
+  } finally {
+    await w.stop()
+    if (stranger) try { process.kill(stranger, 'SIGKILL') } catch {}
+  }
+})
+
+test('SIGINT or SIGTERM to a command-line dispatch cancels the turn, a repeat is ignored, nothing is left; the cancelLimit-th cancel hands the work to a new assignment (POSIX)', posixOnly, async () => {
+  const p = project('cli-cancel')
+  begin(p)
+  const r1 = p.commit()
+  let first
+  for (const sig of ['SIGINT', 'SIGTERM']) {
+    const file = join(root, `cli-cancel-${sig}.jsonl`)
+    const agent = [process.execPath, FAKE, '--child-sleep', '--child-job', '--slow-ms', '60000', '--pid-file', file]
+    const proc = spawn(process.execPath, [SERVICE, 'dispatch', '--repo', p.repo, '--ticket', p.ticket, '--bd-arg', '--sandbox', '--agent', JSON.stringify(agent), '--timeout-ms', '60000'], { stdio: ['ignore', 'pipe', 'ignore'] })
+    let out = ''
+    proc.stdout.on('data', (d) => { out += d })
+    await until(() => pidOf(file, 'sleep') && pidOf(file, 'detached'), 20_000, 'the two children')
+    proc.kill(sig)
+    await pause(50)
+    proc.kill(sig)
+    await exited(proc)
+    assert.equal(proc.exitCode, 1, out)
+    const r = JSON.parse(out)
+    assert.equal(r.outcome, 'cancelled')
+    assert.equal(r.cancel.acknowledged, true)
+    first ??= r.assignment
+    assert.equal(r.assignment, first)
+    await until(() => live(noted(file).map((n) => n.pid)).length === 0, 5_000, 'the worker and its children to stop')
+  }
+  const stop = new AbortController()
+  const file = join(root, 'cli-cancel-third.jsonl')
+  const third = dispatch({ ...ctx(p), agent: [process.execPath, FAKE, '--slow-ms', '60000', '--pid-file', file], timeoutMs: 60_000, signal: stop.signal })
+  await until(() => pidOf(file, 'agent'), 20_000, 'the worker')
+  await pause(500)
+  stop.abort()
+  assert.equal((await third).outcome, 'cancelled')
+  const after = await dispatch({ ...ctx(p), agent: worker(handoff(r1)), timeoutMs: 10_000 })
+  assert.equal(after.outcome, 'applied', after.reason)
+  assert.notEqual(after.assignment, first) // POLICY.cancelLimit (3) cancels: the assignment is spent
+})
+
+test('a double-forked child in the worker\'s group is found and stopped at a cancel; one in a new session escapes, a known limit, and is reported (POSIX)', posixOnly, async () => {
+  const p = project('double-fork')
+  begin(p)
+  const file = join(root, 'double-fork-children.jsonl')
+  const w = startWorker(ctx(p), { agent: [process.execPath, FAKE, '--double-fork', 'same-group,new-session', '--pid-file', file, ...SLOW] })
+  let escaped
+  try {
+    const turn = w.prompt('a long task', { timeoutMs: 60_000 })
+    await until(() => pidOf(file, 'double-fork same-group') && pidOf(file, 'double-fork new-session'), 10_000, 'the two grandchildren')
+    const grouped = pidOf(file, 'double-fork same-group')
+    escaped = pidOf(file, 'double-fork new-session')
+    const c = await w.cancel()
+    assert.equal(c.stopReason, 'cancelled')
+    assert.deepEqual(c.stopped, [grouped])
+    assert.ok(c.maybeEscaped?.some((o) => o.pid === escaped), JSON.stringify(c))
+    await turn
+    await until(() => live([grouped]).length === 0, 5_000, 'the same-group grandchild to stop')
+    assert.deepEqual(live([escaped]), [escaped], 'the new-session grandchild escapes (known limit)')
+    const end = await w.stop()
+    assert.ok(end.maybeEscaped?.some((o) => o.pid === escaped), JSON.stringify(end))
+  } finally {
+    await w.stop()
+    if (escaped) try { process.kill(escaped, 'SIGKILL') } catch {}
+  }
+})
+
+test('a dispatch cancelled by its signal, or by its timeout: session/cancel first, nothing the worker started survives; only the timeout counts as lost (POSIX)', posixOnly, async () => {
+  const p = project('dispatch-cancel')
+  begin(p)
+  const r1 = p.commit()
+  const file = join(root, 'dispatch-cancel.jsonl')
+  const stop = new AbortController()
+  const running = dispatch({ ...ctx(p), agent: [process.execPath, FAKE, '--child-sleep', '--child-job', '--slow-ms', '60000', '--pid-file', file], timeoutMs: 60_000, signal: stop.signal })
+  await until(() => pidOf(file, 'sleep') && pidOf(file, 'detached'), 20_000, 'the two children')
+  stop.abort()
+  const r = await running
+  assert.equal(r.outcome, 'cancelled')
+  assert.equal(r.cancel.stopReason, 'cancelled')
+  assert.equal(r.cancel.acknowledged, true)
+  assert.equal(r.notStopped, undefined)
+  await until(() => live(noted(file).map((n) => n.pid)).length === 0, 5_000, 'the worker and its children to stop')
+  assert.equal(logged(p, 'dispatch').filter((a) => a.cancelled && a.assignment === r.assignment).length, 1)
+  const again = await dispatch({ ...ctx(p), agent: worker(handoff(r1)), timeoutMs: 10_000 })
+  assert.equal(again.outcome, 'applied', again.reason)
+  assert.equal(again.assignment, r.assignment) // a cancel is not a loss: the same assignment is delivered again
+
+  const q = project('dispatch-timeout')
+  begin(q)
+  const qfile = join(root, 'dispatch-timeout.jsonl')
+  const lost = await dispatch({ ...ctx(q), agent: [process.execPath, FAKE, '--child-sleep', '--child-job', '--slow-ms', '60000', '--pid-file', qfile], timeoutMs: 4_000 })
+  assert.equal(lost.outcome, 'lost')
+  assert.equal(lost.cancel.acknowledged, true)
+  assert.deepEqual(lost.cancel.stopped.sort(), [pidOf(qfile, 'sleep'), pidOf(qfile, 'detached')].sort())
+  await until(() => live(noted(qfile).map((n) => n.pid)).length === 0, 5_000, 'the worker and its children to stop')
 })
 
 test('a worker whose replies are always malformed is lost after rejectLimit, so the retry limit still blocks', { skip }, async () => {
