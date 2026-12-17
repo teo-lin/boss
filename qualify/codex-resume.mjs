@@ -152,7 +152,7 @@ async function oneRun(n) {
 }
 
 const verdict = (r) => want === 'control'
-  ? !r.error && !r.loadError && r.sessionChanged && !r.codewordRecalled && !r.sameRolloutFile
+  ? !r.error && !r.loadError && r.sessionChanged && r.nonceCorrect && !r.codewordRecalled && !r.sameRolloutFile
   : !!(r.resumed && r.sameRolloutFile && r.nonceCorrect && r.firstTurnFacts)
 
 // rmSync with force also removes a dangling link, which existsSync would report as missing.
