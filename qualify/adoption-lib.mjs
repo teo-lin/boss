@@ -90,7 +90,7 @@ export function startMemoryGuard({ file, ollama, model, minFreePct = 10, maxSwap
       appendFileSync(file, JSON.stringify(why ? { ...s, breach: why } : s) + '\n')
       if (!why) return
       log(`MEMORY FLOOR BREACHED: ${why}; stopping the run`)
-      const { descendants } = await import('../gate/acp.mjs')
+      const { descendants } = await import('../src/gate/acp.mjs')
       for (const d of descendants(process.pid)) { try { process.kill(d.pid, 'SIGKILL') } catch {} }
       await unloadModel(ollama, model)
       try { onBreach() } finally { process.exit(3) }

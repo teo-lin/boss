@@ -95,10 +95,10 @@ install_node_deps "$DIR" || exit 1
 
 step "The fleet command"
 if RC="$(rc_for_shell)"; then
-  install_fleet_function "$DIR/fleet.sh" "$RC"
+  install_fleet_function "$DIR/bin/fleet.sh" "$RC"
 else
   warn "unsupported shell: ${SHELL:-unknown} — need zsh, bash or fish"
-  warn "call fleet.sh by path instead"
+  warn "call bin/fleet.sh by path instead"
 fi
 
 step "tmux config"
@@ -106,7 +106,7 @@ TMUX_CONF="$HOME/.tmux.conf"
 if [ -e "$TMUX_CONF" ] && [ ! -L "$TMUX_CONF" ]; then
   warn "$TMUX_CONF exists and is not a symlink — left alone; fleet.sh will warn too"
 else
-  say "fleet.sh re-points $TMUX_CONF at the repo's tmux.conf on every run"
+  say "fleet.sh re-points $TMUX_CONF at the repo's config/tmux.conf on every run"
 fi
 
-printf '\nDone. Open a new shell (or: exec $SHELL), then from a repo:\n\n  fleet                            the fleet in roles.yml\n  FLEET_ROLES=roles.local.yml fleet    the local, zero-spend one\n\n'
+printf '\nDone. Open a new shell (or: exec $SHELL), then from a repo:\n\n  fleet                            the fleet in config/roles.yml\n  FLEET_ROLES=roles.local.yml fleet    the local, zero-spend one\n\n'

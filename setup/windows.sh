@@ -182,7 +182,7 @@ if tmux has-session -t "$SESSION" 2>/dev/null; then
   (
     cd "$DIR" || exit 1
     [ -n "$ROLES" ] && export FLEET_ROLES="$ROLES"
-    "$AFOX/fleet.sh" "$S"
+    "$AFOX/bin/fleet.sh" "$S"
   )
   tmux select-window -t "$SESSION:fleet" 2>/dev/null || true
   exec tmux attach -t "$SESSION"
@@ -198,7 +198,7 @@ fi
 # FLEET_ROLES is set for this one fleet.sh run only, so a later `fleet` typed in
 # window 0 still follows .env.
 RUN='echo "starting the fleet — five panes, about half a minute..."'
-RUN="$RUN"'; cd "$AFOX_RUN_DIR" && if [ -n "$AFOX_RUN_ROLES" ]; then FLEET_ROLES="$AFOX_RUN_ROLES" "$AFOX_HOME/fleet.sh"; else "$AFOX_HOME/fleet.sh"; fi'
+RUN="$RUN"'; cd "$AFOX_RUN_DIR" && if [ -n "$AFOX_RUN_ROLES" ]; then FLEET_ROLES="$AFOX_RUN_ROLES" "$AFOX_HOME/bin/fleet.sh"; else "$AFOX_HOME/bin/fleet.sh"; fi'
 RUN="$RUN"'; tmux select-window -t "$AFOX_SESSION:fleet" 2>/dev/null'
 RUN="$RUN"'; CHERE_INVOKING=1 exec bash -l'
 exec tmux new-session -s "$SESSION" -c "$DIR" \
@@ -235,7 +235,7 @@ case ":$PATH:" in
 esac
 
 step "Shell function inside MSYS2"
-install_fleet_function "$DIR/fleet.sh" "$MSYS2_ROOT/home/$(msys2_run 'printf %s "$USER"' 2>/dev/null | tr -d '\r')/.bashrc"
+install_fleet_function "$DIR/bin/fleet.sh" "$MSYS2_ROOT/home/$(msys2_run 'printf %s "$USER"' 2>/dev/null | tr -d '\r')/.bashrc"
 
 step "Default profile"
 if [ -f "$DIR/.env" ] && grep -q '^FLEET_ROLES=' "$DIR/.env"; then

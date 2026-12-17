@@ -629,7 +629,7 @@ async function askTty(question) {
 }
 
 // --- CLI ------------------------------------------------------------------------
-const USAGE = `usage: node gate/service.mjs <command> --repo <dir> --ticket <id> [options]
+const USAGE = `usage: node src/gate/service.mjs <command> --repo <dir> --ticket <id> [options]
   start    --branch <ticket branch> --criterion <text> (repeat)
                                                 create the Beads gate and the log
   dispatch --agent '<JSON array: command, args>' [--timeout-ms <n>]

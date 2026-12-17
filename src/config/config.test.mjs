@@ -1,4 +1,4 @@
-// config.mjs against the shipped files and against malformed ones: node --test config.test.mjs
+// config.mjs against the shipped files and against malformed ones: node --test src/config/config.test.mjs
 
 import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url'
 import { ConfigError, loadFleet, loadPrices } from './config.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
+const SHIPPED = join(HERE, '..', '..', 'config')
 const root = mkdtempSync(join(tmpdir(), 'config-'))
 after(() => rmSync(root, { recursive: true, force: true }))
 
@@ -47,7 +48,7 @@ function fails(opts, pattern) {
 }
 
 test('the shipped roles.yml and providers.yml load and resolve every role', () => {
-  const f = loadFleet(join(HERE, 'roles.yml'), undefined, { CLAUDE_CONFIG_DIR: '/c' })
+  const f = loadFleet(join(SHIPPED, 'roles.yml'), undefined, { CLAUDE_CONFIG_DIR: '/c' })
   assert.equal(f.config_dir, '/c')
   assert.deepEqual(f.roles.map((r) => `${r.name}=${r.provider.name}.${r.model}`),
     ['ORCHESTRATOR=claude.sonnet', 'ARCHITECT=claude.fable', 'DEVELOPER=claude.opus', 'TESTER=devin.swe', 'REVIEWER=codex.gpt-5.6-terra'])
@@ -57,12 +58,12 @@ test('the shipped roles.yml and providers.yml load and resolve every role', () =
 })
 
 test('the shipped local profile loads, and its model with a colon survives', () => {
-  const f = loadFleet(join(HERE, 'roles.local.yml'), undefined, {})
+  const f = loadFleet(join(SHIPPED, 'roles.local.yml'), undefined, {})
   assert.deepEqual([...new Set(f.roles.map((r) => `${r.provider.name}.${r.model}`))], ['goose.qwen3:8b'])
 })
 
 test('the shipped prices.yml loads as numbers', () => {
-  const p = loadPrices(join(HERE, 'prices.yml'))
+  const p = loadPrices(join(SHIPPED, 'prices.yml'))
   assert.deepEqual(p['claude.opus'], { input: 5, cache_write: 6.25, cache_read: 0.5, output: 25 })
 })
 

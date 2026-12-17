@@ -9,7 +9,7 @@ allowed-tools:
 
 # Fleet Operations
 
-`fleet.sh` builds a tmux window named `fleet` with one Claude Code pane per role in `roles.yml`.
+`bin/fleet.sh` builds a tmux window named `fleet` with one Claude Code pane per role in `config/roles.yml`.
 This skill is how you drive and inspect it. All state lives in the tmux server — read it, never
 infer it.
 
@@ -60,7 +60,7 @@ tmux send-keys -t '<sess>:fleet.<idx>' '<prompt>' Enter
 tmux capture-pane -p -t '<sess>:fleet.<idx>' | tail -40      # read the reply
 ```
 
-Resolve `<idx>` from `@role` via the `list-panes` command above; pane order follows `roles.yml`
+Resolve `<idx>` from `@role` via the `list-panes` command above; pane order follows `config/roles.yml`
 order but do not hardcode it.
 
 ## Teardown
@@ -69,7 +69,7 @@ order but do not hardcode it.
 tmux kill-window -t '$43:fleet'
 ```
 
-`fleet.sh` only manages the session it was called in. Fleets in other sessions keep burning tokens
+`bin/fleet.sh` only manages the session it was called in. Fleets in other sessions keep burning tokens
 and CPU — the script prints strays it finds; kill them explicitly.
 
 ## Doctor
@@ -84,7 +84,7 @@ Symptom → cause, in the order they actually occur:
 | Pane borders show no role                    | `@role` option or `pane-border-format` not set on the window.                  |
 | `fleet` command not found                    | `setup.sh` not run, or rc not re-sourced (`exec $SHELL`).                      |
 | Keyboard shortcuts dead                      | Prefix `C-\` not landing; fall back to root bindings (`bind -n`). Unverified.  |
-| Role has no roles.yml entry but pane exists  | Stale window from a previous `roles.yml`; re-run `fleet`.                      |
+| Role has no config/roles.yml entry but pane exists  | Stale window from a previous `config/roles.yml`; re-run `fleet`.                      |
 
 Before reporting a cause, confirm it against the live server (`list-panes`, `capture-pane`,
 `tmux show-options -p -t <pane>`). A plausible explanation is not a diagnosis.
@@ -92,5 +92,5 @@ Before reporting a cause, confirm it against the live server (`list-panes`, `cap
 ## Rules
 
 - Do not spawn, kill or send keys to panes in sessions the user did not name.
-- Do not edit `roles.yml` while diagnosing a running fleet; finish the diagnosis, then change data.
+- Do not edit `config/roles.yml` while diagnosing a running fleet; finish the diagnosis, then change data.
 - Report the command you ran and its raw output, not a summary of what it implies.

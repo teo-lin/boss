@@ -1,7 +1,7 @@
-// Tests for gate/gate.mjs, including the three M0 fixtures from the plan:
+// Tests for src/gate/gate.mjs, including the three M0 fixtures from the plan:
 // stale-evidence rejection, a repeated review request versus a second reviewer, and
 // fourth-cycle escalation.
-//   node --test gate/
+//   node --test src/gate/
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'

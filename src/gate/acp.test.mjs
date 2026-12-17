@@ -1,4 +1,4 @@
-// Unit tests for gate/acp.mjs (node --test gate/acp.test.mjs); Windows and Linux paths are only unit-tested here, the POSIX kills run in service.test.mjs.
+// Unit tests for src/gate/acp.mjs (node --test src/gate/acp.test.mjs); Windows and Linux paths are only unit-tested here, the POSIX kills run in service.test.mjs.
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
