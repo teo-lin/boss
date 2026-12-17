@@ -9,7 +9,7 @@ import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirS
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { startedAt } from './acp.mjs'
+import { openWorker, startedAt } from './acp.mjs'
 import { POLICY } from './gate.mjs'
 import { anchor, brief, close, confirmAnchor, dispatch, load, logPath, logSession, merge, namedSession, parseReply, reap, record, reopen, start, startWorker, status } from './service.mjs'
 
@@ -17,8 +17,6 @@ const HERE = dirname(fileURLToPath(import.meta.url))
 const FAKE = join(HERE, '..', '..', 'qualify', 'fake-acp-agent.mjs')
 const SERVICE = join(HERE, 'service.mjs')
 const BD = ['--sandbox']
-const hasBd = spawnSync('bd', ['--version']).status === 0
-const skip = !hasBd && 'bd is not installed'
 
 mkdirSync(process.env.GATE_TEST_DIR || tmpdir(), { recursive: true })
 const base = realpathSync(process.env.GATE_TEST_DIR || tmpdir())
@@ -28,6 +26,9 @@ const root = mkdtempSync(join(base, 'gate-service-'))
 process.env.AFOX_GATE_KEY_FILE = join(root, 'gate-key')
 process.env.HOME = join(root, 'home') // bd and git write under HOME; keep them in the throwaway folder
 mkdirSync(process.env.HOME)
+// After the HOME switch: a first bd run writes its machine id and config under HOME.
+const hasBd = spawnSync('bd', ['--version']).status === 0
+const skip = !hasBd && 'bd is not installed'
 
 function sh(cmd, args, cwd, expectOk = true, env = process.env) {
   const r = spawnSync(cmd, args, { cwd, encoding: 'utf8', env })
@@ -616,6 +617,97 @@ test('a double-forked child in the worker\'s group is found and stopped at a can
     await w.stop()
     if (escaped) try { process.kill(escaped, 'SIGKILL') } catch {}
   }
+})
+
+test('a cancel that leaves only a maybeEscaped process keeps the worker: the list is a report, as any new orphan of the user can be on it (POSIX)', posixOnly, async () => {
+  const p = project('escaped-keep')
+  begin(p)
+  const file = join(root, 'escaped-keep.jsonl')
+  const w = startWorker(ctx(p), { agent: [process.execPath, FAKE, '--double-fork', 'new-session', '--pid-file', file, ...SLOW] })
+  try {
+    const turn = w.prompt('a long task', { timeoutMs: 60_000 })
+    const escaped = await until(() => pidOf(file, 'double-fork new-session'), 10_000, 'the new-session grandchild')
+    const c = await w.cancel()
+    assert.equal(c.acknowledged, true)
+    assert.ok(c.maybeEscaped?.some((o) => o.pid === escaped), JSON.stringify(c))
+    assert.equal(c.restart, undefined)
+    assert.equal(c.reusable, true, JSON.stringify(c))
+    await turn
+    const next = await w.prompt('NONCE-NEXT2 answer this one', { timeoutMs: 10_000 })
+    assert.match(next.text, /NONCE-NEXT2/)
+  } finally {
+    await w.stop()
+    for (const n of noted(file).filter((n) => n.kind === 'double-fork new-session')) try { process.kill(n.pid, 'SIGKILL') } catch {}
+  }
+})
+
+test('a cancel that left notStopped processes, with no maybeEscaped, retires the worker', { skip }, async () => {
+  const w = openWorker({ command: [process.execPath, FAKE, '--slow-ms', '60000'], cwd: root, afterCancel: () => ({ stopped: [], notStopped: [{ pid: 1, problem: 'not stopped' }] }) })
+  try {
+    const turn = w.prompt('a long task', { timeoutMs: 60_000 })
+    await pause(1_000)
+    const c = await w.cancel()
+    assert.equal(c.acknowledged, true)
+    assert.equal(c.maybeEscaped, undefined)
+    assert.equal(c.reusable, false)
+    assert.match(c.retired, /could not stop/)
+    await turn
+    await assert.rejects(w.prompt('NONCE-NEXT3 answer this one', { timeoutMs: 10_000 }), /must not take another turn/)
+  } finally {
+    await w.stop()
+  }
+})
+
+test('a signal during the ACP handshake ends the dispatch before the turn: the worker is stopped, and no cancel is logged or counted (POSIX)', posixOnly, async () => {
+  const p = project('cancel-handshake')
+  begin(p)
+  const r1 = p.commit()
+  const file = join(root, 'cancel-handshake.jsonl')
+  const stop = new AbortController()
+  const running = dispatch({ ...ctx(p), agent: [process.execPath, FAKE, '--delay-ready', '30000', '--pid-file', file], timeoutMs: 60_000, signal: stop.signal })
+  await until(() => pidOf(file, 'agent'), 20_000, 'the worker')
+  stop.abort()
+  const r = await running
+  assert.equal(r.outcome, 'cancelled')
+  assert.equal(r.beforeTurn, true)
+  assert.ok(r.assignment)
+  assert.equal(r.cancel, undefined)
+  await until(() => live([pidOf(file, 'agent')]).length === 0, 5_000, 'the worker to stop')
+  assert.equal(logged(p, 'dispatch').length, 0)
+  const again = await dispatch({ ...ctx(p), agent: worker(handoff(r1)), timeoutMs: 10_000 })
+  assert.equal(again.outcome, 'applied', again.reason)
+  assert.equal(again.assignment, r.assignment)
+})
+
+test('a signal before the turn, during the lock wait, creates no assignment and starts no worker, so it is no cancel (POSIX)', posixOnly, async () => {
+  const p = project('cancel-before-turn')
+  begin(p)
+  const holder = sleeper()
+  const lockFile = `${logPath(p.repo, p.ticket)}.lock`
+  writeFileSync(lockFile, `${holder.pid} ${await until(() => startedAt(holder.pid), 5_000, 'the start value')}`)
+  const file = join(root, 'cancel-before-turn.jsonl')
+  const agent = [process.execPath, FAKE, '--slow-ms', '60000', '--pid-file', file]
+  const proc = spawn(process.execPath, [SERVICE, 'dispatch', '--repo', p.repo, '--ticket', p.ticket, '--bd-arg', '--sandbox', '--agent', JSON.stringify(agent), '--timeout-ms', '60000'], { stdio: ['ignore', 'pipe', 'ignore'] })
+  let out = ''
+  proc.stdout.on('data', (d) => { out += d })
+  try {
+    await pause(1_500)
+    proc.kill('SIGINT')
+    await pause(500)
+    rmSync(lockFile) // the holder lets go
+    await exited(proc)
+  } finally {
+    holder.kill('SIGKILL')
+    await exited(holder)
+  }
+  const r = JSON.parse(out)
+  assert.equal(r.outcome, 'cancelled')
+  assert.equal(r.beforeTurn, true)
+  assert.equal(r.assignment, undefined)
+  assert.equal(proc.exitCode, 1)
+  assert.equal(existsSync(file), false, 'no worker started')
+  assert.deepEqual(Object.keys(load(ctx(p)).state.assignments), [])
+  assert.equal(logged(p, 'dispatch').length, 0)
 })
 
 test('a dispatch cancelled by its signal, or by its timeout: session/cancel first, nothing the worker started survives; only the timeout counts as lost (POSIX)', posixOnly, async () => {

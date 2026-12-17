@@ -295,7 +295,7 @@ export function openWorker({ command, cwd, killGraceMs = 2_000, onSpawn, beforeS
     try { children = afterCancel?.() ?? {} } catch (e) { children = { afterCancelFailed: e.message, restart: 'the processes the turn started could not be checked' } }
     if (stopReason !== 'cancelled') retired ??= 'its cancel was not acknowledged, so the turn may still be running'
     else if (children.restart) retired ??= children.restart
-    else if (children.notStopped?.length || children.maybeEscaped?.length) retired ??= 'the cancel left processes it could not stop or link to the worker'
+    else if (children.notStopped?.length) retired ??= 'the cancel left processes it could not stop' // maybeEscaped is only a report: any new orphan of the user matches
     return { stopReason, acknowledged: stopReason === 'cancelled', ...children, ...(retired ? { reusable: false, retired } : { reusable: true }) }
   }
 
@@ -313,7 +313,7 @@ export function openWorker({ command, cwd, killGraceMs = 2_000, onSpawn, beforeS
     const late = (why) => (why === 'timeout' ? { lost: `no reply within ${timeoutMs} ms` } : { cancelled: true })
     try {
       const s = await Promise.race([open(), interrupt])
-      if (typeof s === 'string') return { ...late(s), text: '' }
+      if (typeof s === 'string') return { ...late(s), beforeTurn: true, text: '' }
       if (s.lost) return s
       text = ''
       try { onTurn?.() } catch {}
