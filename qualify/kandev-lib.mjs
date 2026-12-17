@@ -161,10 +161,17 @@ export async function startKandev({ kandev, port, home: reuse = null, extraPath 
   // Kandev's children stay in its process group after Kandev itself exits, so signal the group even then.
   const stop = (signal = 'SIGTERM') => {
     stopping = true
-    if (!WIN) try { process.kill(-proc.pid, signal) } catch {}
+    if (!WIN) { if (groupAlive()) try { process.kill(-proc.pid, signal) } catch {} }
     else if (proc.exitCode === null) spawnSync('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { stdio: 'ignore' })
   }
-  const groupAlive = () => { try { process.kill(-proc.pid, 0); return true } catch (e) { return e.code === 'EPERM' } }
+  // Once the group is empty the OS can reuse its number, so after that it is never ours; EPERM means another user's group.
+  let groupGone = false
+  const groupAlive = () => {
+    if (groupGone) return false
+    try { process.kill(-proc.pid, 0); return true } catch { groupGone = true; return false }
+  }
+  // Watch children that outlive Kandev, so the end of the group is seen before its number can be reused.
+  if (!WIN) proc.on('exit', () => { if (!groupAlive()) return; const t = setInterval(() => { if (!groupAlive()) clearInterval(t) }, 500); t.unref() })
   process.on('exit', () => stop())
   if (!reuse) process.on('SIGINT', () => process.exit(130))
 
@@ -211,7 +218,8 @@ export async function startKandev({ kandev, port, home: reuse = null, extraPath 
     return new Promise((resolve, reject) => {
       pending.set(id, { resolve, reject, action })
       ws.send(JSON.stringify({ id, type: 'request', action, payload }))
-      setTimeout(() => { if (pending.delete(id)) reject(new Error(`${action}: timed out`)) }, 30000)
+      // Unref'd: an answered call's timer must not keep the runner alive for 30 s.
+      setTimeout(() => { if (pending.delete(id)) reject(new Error(`${action}: timed out`)) }, 30000).unref()
     })
   }
 
@@ -251,6 +259,7 @@ export async function startKandev({ kandev, port, home: reuse = null, extraPath 
     async close({ keep }) {
       stop()
       ws.close()
+      if (!WIN) await waitFor('kandev to stop', () => !groupAlive(), { timeout: 2000, every: 100 }).catch(() => stop('SIGKILL'))
       if (keep) return log(`kept ${home}`)
       await sleep(1000) // let Windows release the killed processes' file handles
       try { rmSync(home, { recursive: true, force: true }) } catch (e) { log(`could not remove ${home}: ${e.message}`) }

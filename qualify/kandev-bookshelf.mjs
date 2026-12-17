@@ -434,6 +434,26 @@ async function main() {
     const stubbornOk = stubborn.every((s) => s.endsWith('true'))
     ok &&= stubbornOk
     log(`${stubbornOk ? 'PASS' : 'FAIL'} self-test stubborn-stop: ${stubborn.join(', ')}`)
+    // After Kandev's group has ended, its number may belong to another group: stop() and the exit handler send nothing.
+    const spy = `import { writeSync } from 'node:fs'; import { startKandev, sleep } from ${JSON.stringify(lib)}
+      const kill = process.kill.bind(process); let group = 0, watch = false
+      process.kill = (pid, sig) => { if (pid < 0) group = -pid; if (watch && pid < 0) writeSync(2, (sig === 0 ? 'PROBE ' : 'SENT ') + sig + '\\n'); return kill(pid, sig) }
+      const ended = async () => { for (let i = 0; i < 100; i++) { try { kill(-group, 0) } catch { return } await sleep(100) } throw new Error('group did not end') }
+      if (process.argv[1] === 'crash') { await startKandev({ kandev: ${JSON.stringify(join(fakes, 'crash'))}, port: ${port} }).catch((e) => writeSync(2, e.message + '\\n')); await ended(); watch = true }
+      else { const k = await startKandev({ kandev: ${JSON.stringify(args.kandev)}, port: ${port} }); await k.kill(); await ended(); await sleep(1200); watch = true; await k.close({ keep: false }) }
+      writeSync(2, 'DONE\\n')`
+    // No probe after the end either: the lib has already marked the group gone on its own, without a stop() call.
+    const reused = ['crash', 'closed'].map((mode) => {
+      const r = spawnSync(process.execPath, ['--input-type=module', '--eval', spy, mode], { encoding: 'utf8', timeout: 90000 })
+      const err = r.stderr || ''
+      const crashLog = err.match(/log: (\S+\/kq-\S+\.log)/)?.[1]
+      if (crashLog) rmSync(crashLog, { force: true })
+      const sent = (err.match(/SENT /g) || []).length, probes = (err.match(/PROBE /g) || []).length
+      return { ok: r.status === 0 && err.includes('DONE') && sent === 0 && probes === 0, text: `${mode} ${sent} signals ${probes} probes${r.status !== 0 ? ` (exit ${r.status}${r.error ? ` ${r.error.message}` : ''}: ${err.trim().split('\n').pop()})` : ''}` }
+    })
+    const reusedOk = reused.every((r) => r.ok)
+    ok &&= reusedOk
+    log(`${reusedOk ? 'PASS' : 'FAIL'} self-test ended-group: ${reused.map((r) => r.text).join(', ')}`)
     log(`${exitGone ? 'PASS' : 'FAIL'} self-test exits-at-once: temporary home ${exitHome} removed ${exitGone} (${String(exitErr).split('\n')[0]})`)
     // Offline: an unparseable half line after the cancel is a warning; the verdict stays NOT SEEN.
     const hw = join(outDir, 'half-line', 'wire')
