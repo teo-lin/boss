@@ -1,0 +1,20 @@
+.beads/issues.jsonl
+  s_f58c0d0d350d46::t_dfa8918effa4dc 46
+  s_f58c0d0d350d46::t_59996c703dfa64 38
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "3635e96994a31aaeaeb5499155551ef632f6fbc4",
+  "prompts": {},
+  "sessions": {
+    "s_f58c0d0d350d46": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "b586cf46-75de-4fd7-a017-c2ba9e0fa67e",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "teolin <85103697+teo-lin@users.noreply.github.com>"
+    }
+  }
+}
