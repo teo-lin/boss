@@ -224,7 +224,7 @@ function withLog({ repo, ticket, bdArgs = [], lockUntil }, fn, { allowUnanchored
     } else {
       for (const n of notes) append(n)
     }
-    return fn({ records, append, file, reopenedGate, takenFrom })
+    return fn({ records, append, file, reopenedGate, takenFrom, unanchored })
   } finally {
     unlock()
   }
@@ -253,9 +253,11 @@ export function load({ repo, ticket, bdArgs = [] }) {
   return { records, state: stateOf(records), unanchored }
 }
 
-// Apply one gate event and log it, rejected or not, so replay rebuilds the rejections too.
-export function record(ctx, event) {
+// Apply one gate event and log it, rejected or not, so replay rebuilds the rejections too. A guard that returns a value under the lock stops it.
+export function record(ctx, event, guard = null) {
   return withLog(ctx, ({ records, append }) => {
+    const stop = guard?.(records)
+    if (stop) return { ok: false, stopped: stop }
     const r = apply(stateOf(records), event)
     append({ kind: 'event', event, ok: r.ok, ...(r.reason ? { reason: r.reason } : {}) })
     return r
@@ -354,7 +356,7 @@ function normalise(repo, report) {
 const workerFile = (ctx, pid) => join(dirname(logPath(ctx.repo, ctx.ticket)), `${ctx.ticket}.worker-${pid}.json`)
 const refusedFiles = (ctx) => {
   const dir = dirname(logPath(ctx.repo, ctx.ticket))
-  return existsSync(dir) ? readdirSync(dir).filter((n) => n.startsWith(`${ctx.ticket}.worker-`) && n.endsWith('.refused')) : []
+  return existsSync(dir) ? readdirSync(dir).filter((n) => n.startsWith(`${ctx.ticket}.worker-`) && n.endsWith('.refused')).map((n) => join(dir, n)) : []
 }
 
 // command is the worker's argv, or a descendant's args as ps printed them.
@@ -661,8 +663,8 @@ export async function dispatch({ repo, ticket, bdArgs = [], agent, timeoutMs, ki
   const notStoppedOut = () => (notStopped.length ? { notStopped } : {})
   const pre = { ...ctx, lockUntil: Date.now() + 30_000 } // one deadline for the wait below and the lock of the assignment line
   if (await abortedBeforeTurn(ctx, signal, pre.lockUntil)) return { outcome: 'cancelled', beforeTurn: true, ...reaped, ...notStoppedOut() }
-  let loaded = load(ctx)
-  if (lastClose(loaded.records)?.intent === true) { withLog(pre, () => {}); loaded = load(ctx) } // re-opens a gate an interrupted close resolved
+  // Under the lock, so another dispatch's line and its anchor are never read half done; it also re-opens a gate an interrupted close resolved.
+  const loaded = withLog(pre, ({ records, unanchored }) => ({ records: [...records], state: stateOf(records), unanchored }), { allowUnanchored: true })
   const { records, state } = loaded
   const anchored = anchoredRecords(loaded)
   const need = needs(state)
@@ -670,9 +672,10 @@ export async function dispatch({ repo, ticket, bdArgs = [], agent, timeoutMs, ki
   if (need.blocked) return { outcome: 'blocked', reason: need.blocked, ...reaped, ...notStoppedOut() }
   const waiting = need.waitingOn[0]
   const open = waiting && openDelivery(anchored, waiting)
-  const stuck = open && (refusedFiles(ctx).length || notStopped.length) // a worker afox could not stop may still be in its turn
-  if (stuck && (open.state === 'sending' || retry)) {
-    return { outcome: 'in-flight', assignment: waiting, nonce: open.nonce, reason: 'a worker of an earlier dispatch could not be stopped or checked (notStopped, or a .refused worker file to review and remove)', ...reaped, ...notStoppedOut() }
+  const blockedBy = open ? refusedFiles(ctx) : [] // a worker afox could not stop may still be in its turn
+  if (open && (blockedBy.length || notStopped.length) && (open.state === 'sending' || retry)) {
+    const files = blockedBy.length ? { refusedWorkerFiles: blockedBy, clear: 'check that no worker of this ticket still runs, then remove these files' } : {}
+    return { outcome: 'in-flight', assignment: waiting, nonce: open.nonce, reason: 'a worker of an earlier dispatch could not be stopped or checked (notStopped, or a .refused worker file)', ...reaped, ...files, ...notStoppedOut() }
   }
   if (open?.state === 'sending') {
     const owner = open.owner ?? {}
@@ -685,10 +688,14 @@ export async function dispatch({ repo, ticket, bdArgs = [], agent, timeoutMs, ki
   const spent = waiting && (lostBefore(records, waiting) || rejections(records, waiting) >= (state.policy.rejectLimit ?? Infinity) || cancels(records, waiting) >= (state.policy.cancelLimit ?? POLICY.cancelLimit))
   let s = state
   let a
+  // Another dispatch may have sent the assignment, or found it unknown, since our read: then no new nonce or owner.
+  const notOpen = (recs) => { const o = waiting && openDelivery(recs, waiting); return o && (o.state === 'sending' || !retry) ? o : null }
+  const busyOut = (o) => ({ outcome: o.state === 'unknown' ? 'unknown' : 'in-flight', assignment: waiting, nonce: o.nonce, reason: o.state === 'unknown' ? o.reason : 'another dispatch is delivering this assignment', ...reaped, ...notStoppedOut() })
   if (waiting && !spent) {
     a = state.assignments[waiting]
     if (deliveredBefore(anchored, waiting)) {
-      const r = record(pre, { type: 'redeliver', assignmentId: waiting, nonce: token('NONCE') })
+      const r = record(pre, { type: 'redeliver', assignmentId: waiting, nonce: token('NONCE') }, notOpen)
+      if (r.stopped) return busyOut(r.stopped)
       if (!r.ok) return { outcome: 'rejected', reason: r.reason, ...reaped, ...notStoppedOut() }
       s = r.state
       a = r.assignment
@@ -697,8 +704,9 @@ export async function dispatch({ repo, ticket, bdArgs = [], agent, timeoutMs, ki
     const assignmentId = token('ASG')
     const nonce = token('NONCE')
     const r = waiting
-      ? record(pre, { type: 'reassign', assignmentId: waiting, newAssignmentId: assignmentId, nonce })
+      ? record(pre, { type: 'reassign', assignmentId: waiting, newAssignmentId: assignmentId, nonce }, notOpen)
       : record(pre, { type: 'assign', role: need.role, requestId: `${need.stage}:c${need.cycle}:${need.revision ?? 'none'}:e${state.events.length}`, assignmentId, nonce })
+    if (r.stopped) return busyOut(r.stopped)
     if (!r.ok) return { outcome: 'rejected', reason: r.reason, ...reaped, ...notStoppedOut() }
     if (r.blocked) return { outcome: 'blocked', reason: r.state.blocked.reason, ...reaped, ...notStoppedOut() }
     s = r.state
@@ -904,7 +912,9 @@ const USAGE = `usage: node src/gate/service.mjs <command> --repo <dir> --ticket 
                                                 create the Beads gate and the log
   dispatch --agent '<JSON array: command, args>' [--timeout-ms <n>] [--retry]
                                                 assign the next stage to one ACP worker; SIGINT or SIGTERM cancels the turn;
-                                                --retry delivers an assignment whose last delivery is unknown again
+                                                --retry delivers an assignment whose last delivery is unknown again;
+                                                a <ticket>.worker-*.refused file next to the log blocks recovery and --retry:
+                                                check that its worker no longer runs, then remove the file
   edit     --revision <commit>                  the checkout moved off the candidate (one-checkout mode)
   unblock                                       resume a blocked ticket
   reopen                                        start the next attempt after the branch moved past a done decision

@@ -1240,7 +1240,7 @@ const deliveries = (p) => ledger(load(ctx(p)).records)
 const safely = (fn) => () => { try { return fn() } catch { return null } } // a file read while it is written
 const history = (h) => Object.entries(JSON.parse(readFileSync(h.state, 'utf8')).sessions).flatMap(([id, x]) => x.history.map((m) => ({ ...m, session: id })))
 const asked = (h, nonce) => history(h).filter((m) => m.role === 'user' && (!nonce || m.text.includes(nonce)))
-const cliDispatch = (p, agent, ...more) => spawn(process.execPath, [SERVICE, 'dispatch', '--repo', p.repo, '--ticket', p.ticket, '--bd-arg', '--sandbox', '--agent', JSON.stringify(agent), '--timeout-ms', '60000', ...more], { stdio: ['ignore', 'pipe', 'ignore'] })
+const cliDispatch = (p, agent, ...more) => spawn(process.execPath, [SERVICE, 'dispatch', '--repo', p.repo, '--ticket', p.ticket, '--bd-arg', '--sandbox', '--agent', JSON.stringify(agent), '--timeout-ms', '60000', ...more], { stdio: ['ignore', 'pipe', 'pipe'] })
 
 // A command-line dispatch killed with SIGKILL once its prompt is in the agent's saved history: afox dies between delivery and answer.
 async function crashMidTurn(p, agent, h) {
@@ -1327,6 +1327,10 @@ test('afox killed between delivery and answer, the reply not saved: the next dis
   const held = await dispatch({ ...ctx(p), agent: dev.next(handoff(r1)), timeoutMs: 10_000, retry: true })
   assert.equal(held.outcome, 'in-flight')
   assert.match(held.reason, /could not be stopped or checked/)
+  assert.deepEqual(held.refusedWorkerFiles, [refusedFile])
+  const guarded = record(ctx(p), { type: 'redeliver', assignmentId: d.assignment, nonce: 'NONCE-GUARD' }, () => 'held')
+  assert.deepEqual([guarded.ok, guarded.stopped], [false, 'held'])
+  assert.equal(load(ctx(p)).records.filter((x) => x.kind === 'event' && x.event.nonce === 'NONCE-GUARD').length, 0, 'a stopped record writes nothing')
   assert.equal(asked(dev).length, 1, 'no retry while a worker may still run')
   rmSync(refusedFile)
 
@@ -1390,20 +1394,23 @@ test('a sending line\'s owner: a PID without its start value never counts as ali
 })
 
 test('two dispatches started together, in two processes and in one: exactly one prompt reaches the agent, the other returns in-flight', posixOnly, async () => {
-  const p = project('ledger-race')
-  begin(p)
-  const r1 = p.commit()
-  const dev = harness('ledger-race-dev')
-  const agent = dev.next(handoff(r1), '--slow-ms', '3000')
-  const outs = ['', '']
-  const procs = [cliDispatch(p, agent)]
-  await pause(100)
-  procs.push(cliDispatch(p, agent))
-  procs.forEach((proc, i) => proc.stdout.on('data', (d) => { outs[i] += d }))
-  await Promise.all(procs.map(exited))
-  assert.deepEqual(outs.map((o) => JSON.parse(o).outcome).sort(), ['applied', 'in-flight'], outs.join('\n'))
-  assert.equal(asked(dev).length, 1, 'one prompt on the wire')
-  assert.deepEqual(deliveries(p).map((x) => x.state), ['answered'])
+  for (const gap of [0, 30, 100]) {
+    const p = project(`ledger-race-${gap}`)
+    begin(p)
+    const r1 = p.commit()
+    const dev = harness(`ledger-race-${gap}-dev`)
+    const agent = dev.next(handoff(r1), '--slow-ms', '3000')
+    const outs = ['', '']
+    const errs = ['', '']
+    const procs = [cliDispatch(p, agent)]
+    await pause(gap)
+    procs.push(cliDispatch(p, agent))
+    procs.forEach((proc, i) => { proc.stdout.on('data', (d) => { outs[i] += d }); proc.stderr?.on('data', (d) => { errs[i] += d }) })
+    await Promise.all(procs.map(exited))
+    assert.deepEqual(outs.map((o) => JSON.parse(o || '{}').outcome).sort(), ['applied', 'in-flight'], `${gap} ms: ${outs.join('\n')} ${errs.join('\n')}`)
+    assert.equal(asked(dev).length, 1, 'one prompt on the wire')
+    assert.deepEqual(deliveries(p).map((x) => x.state), ['answered'])
+  }
 
   const q = project('ledger-race-here')
   begin(q)
